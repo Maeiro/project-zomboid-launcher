@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -14,12 +14,14 @@ use std::{
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+use base64::Engine;
+use chrono::DateTime;
 use fs2::available_space;
 use futures_util::StreamExt;
 use regex::Regex;
 use reqwest::{
     Client, Response, StatusCode, Url,
-    header::{CONTENT_RANGE, CONTENT_TYPE, RANGE},
+    header::{CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, RANGE},
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -66,13 +68,88 @@ struct InstallProgress {
     total: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ModInstallSummary {
     folder_name: String,
     id: String,
     name: String,
     version: Option<String>,
+    supported_builds: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledMod {
+    folder_name: String,
+    id: String,
+    name: String,
+    version: Option<String>,
+    supported_builds: Vec<String>,
+    has_thumbnail: bool,
+    in_last_package: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledModsSnapshot {
+    mods: Vec<InstalledMod>,
+    package_known: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallModsResult {
+    mods: Vec<ModInstallSummary>,
+    package_manifest_saved: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModPackageUpdateStatus {
+    state: String,
+}
+
+struct RemoteModsRevision {
+    fingerprint: String,
+    modified_at: Option<SystemTime>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModRemovalFailure {
+    folder_name: String,
+    reason: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveModsResult {
+    removed: Vec<String>,
+    failed: Vec<ModRemovalFailure>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackageManifest {
+    mods: Vec<ModInstallSummary>,
+    #[serde(default)]
+    source_revision: Option<String>,
+}
+
+#[derive(Clone)]
+struct ModInfoLocation {
+    priority: u8,
+    version: Option<String>,
+}
+
+#[derive(Default)]
+struct ModInfoFields {
+    id: Option<String>,
+    name: Option<String>,
+    version: Option<String>,
+    poster: Option<String>,
+    icon: Option<String>,
 }
 
 struct ModPackage {
@@ -91,6 +168,69 @@ fn get_status(
 #[tauri::command]
 fn get_mods_path(app: AppHandle) -> Result<String, String> {
     Ok(user_mods_dir(&app)?.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn get_installed_mods(app: AppHandle) -> Result<InstalledModsSnapshot, String> {
+    tokio::task::spawn_blocking(move || installed_mods_snapshot(&app))
+        .await
+        .map_err(|_| "Não foi possível carregar a lista de mods.".to_string())?
+}
+
+#[tauri::command]
+async fn check_mods_package_update(app: AppHandle) -> Result<ModPackageUpdateStatus, String> {
+    let Some(manifest) = read_package_manifest(&app) else {
+        return Ok(ModPackageUpdateStatus {
+            state: "unknown".into(),
+        });
+    };
+
+    let latest_revision = fetch_remote_mods_revision().await?;
+    let state = if let Some(installed_revision) = manifest.source_revision {
+        if installed_revision == latest_revision.fingerprint {
+            "upToDate"
+        } else {
+            "updateAvailable"
+        }
+    } else {
+        legacy_package_update_state(&app, latest_revision.modified_at)
+    };
+
+    Ok(ModPackageUpdateStatus {
+        state: state.into(),
+    })
+}
+
+#[tauri::command]
+async fn get_installed_mod_thumbnail(
+    app: AppHandle,
+    folder_name: String,
+) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || installed_mod_thumbnail(&app, &folder_name))
+        .await
+        .map_err(|_| "Não foi possível carregar a miniatura do mod.".to_string())?
+}
+
+#[tauri::command]
+async fn remove_installed_mods(
+    app: AppHandle,
+    folder_names: Vec<String>,
+    control: State<'_, InstallControl>,
+) -> Result<RemoveModsResult, String> {
+    if control.busy.swap(true, Ordering::AcqRel) {
+        return Err("Aguarde a operação atual terminar.".into());
+    }
+
+    let app_for_remove = app.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        remove_installed_mods_inner(&app_for_remove, folder_names, |completed, total| {
+            emit_progress(&app_for_remove, "removing", completed, total);
+        })
+    })
+    .await
+    .map_err(|_| "A remoção dos mods foi interrompida inesperadamente.".to_string());
+    control.busy.store(false, Ordering::Release);
+    result?
 }
 
 #[tauri::command]
@@ -132,7 +272,7 @@ async fn install_game(app: AppHandle, control: State<'_, InstallControl>) -> Res
 async fn install_mods(
     app: AppHandle,
     control: State<'_, InstallControl>,
-) -> Result<Vec<ModInstallSummary>, String> {
+) -> Result<InstallModsResult, String> {
     if control.busy.swap(true, Ordering::AcqRel) {
         return Err("Outra instalação já está em andamento.".into());
     }
@@ -227,6 +367,359 @@ fn write_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
         .map_err(|_| "Não foi possível salvar as configurações do launcher.".to_string())?;
     fs::write(path, bytes)
         .map_err(|_| "Não foi possível salvar as configurações do launcher.".to_string())
+}
+
+fn package_manifest_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(settings_path(app)?.with_file_name("mods-manifest.json"))
+}
+
+fn read_package_manifest(app: &AppHandle) -> Option<PackageManifest> {
+    let path = package_manifest_path(app).ok()?;
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn legacy_package_update_state(
+    app: &AppHandle,
+    remote_modified_at: Option<SystemTime>,
+) -> &'static str {
+    let Some(remote_modified_at) = remote_modified_at else {
+        return "unknown";
+    };
+    let local_manifest_modified_at = package_manifest_path(app)
+        .ok()
+        .and_then(|path| fs::metadata(path).ok())
+        .and_then(|metadata| metadata.modified().ok());
+    let Some(local_manifest_modified_at) = local_manifest_modified_at else {
+        return "unknown";
+    };
+
+    let clock_tolerance = Duration::from_secs(5 * 60);
+    if remote_modified_at
+        .duration_since(local_manifest_modified_at)
+        .is_ok_and(|difference| difference > clock_tolerance)
+    {
+        "updateAvailable"
+    } else if local_manifest_modified_at
+        .duration_since(remote_modified_at)
+        .is_ok_and(|difference| difference > clock_tolerance)
+    {
+        "upToDate"
+    } else {
+        "unknown"
+    }
+}
+
+fn write_package_manifest(
+    app: &AppHandle,
+    mods: &[ModInstallSummary],
+    source_revision: Option<String>,
+) -> Result<(), String> {
+    let path = package_manifest_path(app)?;
+    let manifest = PackageManifest {
+        mods: mods.to_vec(),
+        source_revision,
+    };
+    let bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|_| "Não foi possível registrar o pacote de mods.".to_string())?;
+    fs::write(path, bytes).map_err(|_| "Não foi possível registrar o pacote de mods.".to_string())
+}
+
+fn installed_mods_snapshot(app: &AppHandle) -> Result<InstalledModsSnapshot, String> {
+    let manifest = read_package_manifest(app);
+    let package_folders = manifest
+        .as_ref()
+        .map(|manifest| {
+            manifest
+                .mods
+                .iter()
+                .map(|mod_info| mod_info.folder_name.to_ascii_lowercase())
+                .collect::<HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let mods = scan_installed_mods(&user_mods_dir(app)?)?
+        .into_iter()
+        .map(|(summary, has_thumbnail)| InstalledMod {
+            in_last_package: package_folders.contains(&summary.folder_name.to_ascii_lowercase()),
+            folder_name: summary.folder_name,
+            id: summary.id,
+            name: summary.name,
+            version: summary.version,
+            supported_builds: summary.supported_builds,
+            has_thumbnail,
+        })
+        .collect();
+
+    Ok(InstalledModsSnapshot {
+        mods,
+        package_known: manifest.is_some(),
+    })
+}
+
+fn scan_installed_mods(mods_dir: &Path) -> Result<Vec<(ModInstallSummary, bool)>, String> {
+    if !mods_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let metadata = fs::symlink_metadata(mods_dir)
+        .map_err(|_| "Não foi possível acessar a pasta de mods.".to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("A pasta de mods não é um diretório válido.".into());
+    }
+
+    let root = fs::canonicalize(mods_dir)
+        .map_err(|_| "Não foi possível acessar a pasta de mods.".to_string())?;
+    let entries = fs::read_dir(&root)
+        .map_err(|_| "Não foi possível listar os mods instalados.".to_string())?;
+    let mut mods = Vec::new();
+
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            continue;
+        }
+        let folder_name = entry.file_name().to_string_lossy().into_owned();
+        if !is_safe_mod_folder_name(&folder_name) {
+            continue;
+        }
+        if let Ok(Some((summary, thumbnail))) = read_installed_mod_info(&root, &entry.path()) {
+            mods.push((summary, thumbnail.is_some()));
+        }
+    }
+
+    mods.sort_by(|left, right| {
+        left.0
+            .name
+            .to_lowercase()
+            .cmp(&right.0.name.to_lowercase())
+            .then_with(|| left.0.folder_name.cmp(&right.0.folder_name))
+    });
+    Ok(mods)
+}
+
+fn read_installed_mod_info(
+    mods_root: &Path,
+    mod_dir: &Path,
+) -> Result<Option<(ModInstallSummary, Option<PathBuf>)>, String> {
+    let mod_dir = fs::canonicalize(mod_dir)
+        .map_err(|_| "Não foi possível acessar uma pasta de mod.".to_string())?;
+    if !mod_dir.starts_with(mods_root) || !mod_dir.is_dir() {
+        return Ok(None);
+    }
+    let folder_name = mod_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| is_safe_mod_folder_name(name))
+        .ok_or_else(|| "O nome da pasta de um mod é inválido.".to_string())?
+        .to_string();
+
+    let mut candidates = vec![
+        mod_dir.join("common").join("mod.info"),
+        mod_dir.join("mod.info"),
+    ];
+    if let Ok(entries) = fs::read_dir(&mod_dir) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                continue;
+            }
+            let version = entry.file_name().to_string_lossy().into_owned();
+            if !is_version_folder(&version) {
+                continue;
+            }
+            candidates.push(entry.path().join("common").join("mod.info"));
+            candidates.push(entry.path().join("mod.info"));
+        }
+    }
+
+    let mut chosen: Option<(ModInfoLocation, ModInfoFields)> = None;
+    let mut supported_builds = BTreeSet::new();
+    for candidate in candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        let relative = candidate
+            .strip_prefix(&mod_dir)
+            .map_err(|_| "Um arquivo mod.info saiu da pasta do mod.".to_string())?;
+        let components = relative
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(value) => value.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let Some(location) = mod_info_location(&components) else {
+            continue;
+        };
+        let Ok(canonical_file) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !canonical_file.starts_with(&mod_dir) || !canonical_file.is_file() {
+            continue;
+        }
+        let Ok(contents) = fs::read_to_string(canonical_file) else {
+            continue;
+        };
+        if let Some(build) = location.build_name() {
+            supported_builds.insert(build);
+        }
+        let fields = parse_mod_info_fields(&contents);
+        if chosen
+            .as_ref()
+            .is_none_or(|(current, _)| prefers_mod_info(&location, current))
+        {
+            chosen = Some((location, fields));
+        }
+    }
+
+    let Some((_, fields)) = chosen else {
+        return Ok(None);
+    };
+    let thumbnail = find_mod_thumbnail(&mod_dir, &fields);
+    let id = fields.id.unwrap_or_else(|| folder_name.clone());
+    let summary = ModInstallSummary {
+        folder_name,
+        id: id.clone(),
+        name: fields.name.unwrap_or(id),
+        version: fields.version,
+        supported_builds: supported_builds.into_iter().collect(),
+    };
+    Ok(Some((summary, thumbnail)))
+}
+
+fn find_mod_thumbnail(root: &Path, fields: &ModInfoFields) -> Option<PathBuf> {
+    let canonical_root = fs::canonicalize(root).ok()?;
+    let mut candidates = Vec::new();
+    for value in [&fields.poster, &fields.icon].into_iter().flatten() {
+        let relative = Path::new(value);
+        if !relative.is_absolute()
+            && relative
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            candidates.push(canonical_root.join(relative));
+        }
+    }
+    candidates.extend(
+        [
+            "poster.png",
+            "poster.jpg",
+            "poster.jpeg",
+            "poster.webp",
+            "icon.png",
+            "icon.jpg",
+            "icon.jpeg",
+            "icon.webp",
+            "generic.png",
+        ]
+        .into_iter()
+        .map(|name| canonical_root.join(name)),
+    );
+
+    candidates.into_iter().find_map(|candidate| {
+        let canonical_candidate = fs::canonicalize(candidate).ok()?;
+        (canonical_candidate.starts_with(&canonical_root) && canonical_candidate.is_file())
+            .then_some(canonical_candidate)
+    })
+}
+
+fn installed_mod_thumbnail(app: &AppHandle, folder_name: &str) -> Result<Option<String>, String> {
+    if !is_safe_mod_folder_name(folder_name) {
+        return Err("O nome da pasta do mod é inválido.".into());
+    }
+    let mods_dir = user_mods_dir(app)?;
+    let metadata = fs::symlink_metadata(&mods_dir)
+        .map_err(|_| "A pasta local de mods não foi encontrada.".to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("A pasta local de mods não é válida.".into());
+    }
+    let mods_root = fs::canonicalize(&mods_dir)
+        .map_err(|_| "Não foi possível acessar a pasta local de mods.".to_string())?;
+    let mod_dir = mods_root.join(folder_name);
+    let metadata =
+        fs::symlink_metadata(&mod_dir).map_err(|_| "O mod não está mais instalado.".to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("A pasta do mod não é válida.".into());
+    }
+    let Some((_, Some(thumbnail))) = read_installed_mod_info(&mods_root, &mod_dir)? else {
+        return Ok(None);
+    };
+    let size = fs::metadata(&thumbnail)
+        .map_err(|_| "Não foi possível ler a miniatura do mod.".to_string())?
+        .len();
+    if size > 3 * 1024 * 1024 {
+        return Ok(None);
+    }
+    let bytes =
+        fs::read(&thumbnail).map_err(|_| "Não foi possível ler a miniatura do mod.".to_string())?;
+    let mime = match thumbnail
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    };
+    Ok(Some(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )))
+}
+
+fn remove_installed_mods_inner<F>(
+    app: &AppHandle,
+    folder_names: Vec<String>,
+    mut on_progress: F,
+) -> Result<RemoveModsResult, String>
+where
+    F: FnMut(u64, u64),
+{
+    let mods_dir = user_mods_dir(app)?;
+    let metadata = fs::symlink_metadata(&mods_dir)
+        .map_err(|_| "A pasta local de mods não foi encontrada.".to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("A pasta local de mods não é válida.".into());
+    }
+    let mods_root = fs::canonicalize(&mods_dir)
+        .map_err(|_| "Não foi possível acessar a pasta local de mods.".to_string())?;
+    let mut selected = Vec::new();
+    let mut seen = HashSet::new();
+    for folder_name in folder_names {
+        if !is_safe_mod_folder_name(&folder_name) {
+            return Err("A seleção contém um nome de pasta inválido.".into());
+        }
+        if seen.insert(folder_name.to_ascii_lowercase()) {
+            selected.push(folder_name);
+        }
+    }
+
+    let total = selected.len() as u64;
+    let mut removed = Vec::new();
+    let mut failed = Vec::new();
+    for (index, folder_name) in selected.into_iter().enumerate() {
+        let destination = mods_root.join(&folder_name);
+        let result = match fs::symlink_metadata(&destination) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                Err("A pasta do mod não é válida.".to_string())
+            }
+            Ok(_) => match fs::canonicalize(&destination) {
+                Ok(canonical) if canonical.parent() == Some(mods_root.as_path()) => {
+                    fs::remove_dir_all(canonical)
+                        .map_err(|_| "Não foi possível remover a pasta do mod.".to_string())
+                }
+                _ => Err("O caminho do mod saiu da pasta local de mods.".to_string()),
+            },
+            Err(_) => Err("O mod não está mais instalado.".to_string()),
+        };
+        match result {
+            Ok(()) => removed.push(folder_name.clone()),
+            Err(reason) => failed.push(ModRemovalFailure {
+                folder_name: folder_name.clone(),
+                reason,
+            }),
+        }
+        on_progress((index + 1) as u64, total);
+    }
+    Ok(RemoveModsResult { removed, failed })
 }
 
 fn is_game_install(path: &Path) -> bool {
@@ -360,7 +853,7 @@ async fn install_game_inner(app: AppHandle, cancelled: Arc<AtomicBool>) -> Resul
 async fn install_mods_inner(
     app: AppHandle,
     cancelled: Arc<AtomicBool>,
-) -> Result<Vec<ModInstallSummary>, String> {
+) -> Result<InstallModsResult, String> {
     let mods_dir = user_mods_dir(&app)?;
     let profile_dir = mods_dir
         .parent()
@@ -373,7 +866,7 @@ async fn install_mods_inner(
     let backup = mods_backup_path(profile_dir);
 
     let result = async {
-        download_mods_archive(
+        let source_revision = download_mods_archive(
             profile_dir,
             &archive_path,
             &cancelled,
@@ -387,6 +880,16 @@ async fn install_mods_inner(
         }
 
         let package = inspect_mod_archive(&archive_path)?;
+        if package.mods.is_empty() {
+            let package_manifest_saved =
+                write_package_manifest(&app, &package.mods, source_revision).is_ok();
+            emit_progress(&app, "complete", 0, 0);
+            return Ok(InstallModsResult {
+                mods: package.mods,
+                package_manifest_saved,
+            });
+        }
+
         ensure_directory(&mods_dir, "Não foi possível acessar a pasta de mods.")?;
         let free_space = available_space(profile_dir)
             .map_err(|_| "Não foi possível verificar o espaço livre no disco.".to_string())?;
@@ -432,13 +935,18 @@ async fn install_mods_inner(
             &package.mods,
             |completed, total| emit_progress(&app, "installing", completed, total),
         )?;
+        let package_manifest_saved =
+            write_package_manifest(&app, &package.mods, source_revision).is_ok();
         emit_progress(
             &app,
             "complete",
             package.mods.len() as u64,
             package.mods.len() as u64,
         );
-        Ok(package.mods)
+        Ok(InstallModsResult {
+            mods: package.mods,
+            package_manifest_saved,
+        })
     }
     .await;
 
@@ -454,7 +962,7 @@ async fn download_mods_archive<F>(
     archive_path: &Path,
     cancelled: &AtomicBool,
     mut on_progress: F,
-) -> Result<u64, String>
+) -> Result<Option<String>, String>
 where
     F: FnMut(u64, u64),
 {
@@ -510,6 +1018,7 @@ where
     } else {
         response.content_length().unwrap_or(0)
     };
+    let source_revision = package_revision(&response, total);
 
     if total > 0 {
         let free_space = available_space(download_dir)
@@ -567,7 +1076,7 @@ where
         return Err("O pacote de mods está incompleto. Tente novamente.".into());
     }
     on_progress(completed, total.max(completed));
-    Ok(completed)
+    Ok(source_revision)
 }
 
 fn inspect_mod_archive(path: &Path) -> Result<ModPackage, String> {
@@ -577,7 +1086,7 @@ fn inspect_mod_archive(path: &Path) -> Result<ModPackage, String> {
         .map_err(|_| "O pacote de mods está incompleto ou não é compatível.".to_string())?;
     let mut total_uncompressed_size = 0u64;
     let mut seen_paths = HashSet::new();
-    let mut mods: BTreeMap<String, (bool, ModInstallSummary)> = BTreeMap::new();
+    let mut mods: BTreeMap<String, (ModInfoLocation, ModInstallSummary)> = BTreeMap::new();
 
     for index in 0..archive.len() {
         let (relative_path, size, is_directory, is_symlink) = {
@@ -610,7 +1119,7 @@ fn inspect_mod_archive(path: &Path) -> Result<ModPackage, String> {
                 .ok_or_else(|| "O tamanho declarado do pacote é inválido.".to_string())?;
         }
 
-        let Some((folder_name, is_common_metadata)) = mod_info_root(&relative_path) else {
+        let Some((folder_name, location)) = mod_info_root(&relative_path) else {
             continue;
         };
         if !is_safe_mod_folder_name(&folder_name) {
@@ -627,14 +1136,24 @@ fn inspect_mod_archive(path: &Path) -> Result<ModPackage, String> {
         metadata_entry
             .read_to_string(&mut metadata)
             .map_err(|_| "Não foi possível ler os metadados de um mod.".to_string())?;
-        let summary = parse_mod_info(&metadata, folder_name)?;
+        let mut summary = parse_mod_info(&metadata, folder_name);
         let key = summary.folder_name.to_ascii_lowercase();
 
-        match mods.get(&key) {
-            Some((true, _)) if !is_common_metadata => {}
-            _ => {
-                mods.insert(key, (is_common_metadata, summary));
+        if let Some((current_location, current_summary)) = mods.get_mut(&key) {
+            if let Some(build) = location.build_name() {
+                if !current_summary.supported_builds.contains(&build) {
+                    current_summary.supported_builds.push(build);
+                    current_summary.supported_builds.sort();
+                }
             }
+            if prefers_mod_info(&location, current_location) {
+                summary.supported_builds = current_summary.supported_builds.clone();
+                *current_location = location;
+                *current_summary = summary;
+            }
+        } else {
+            summary.supported_builds = location.build_name().into_iter().collect();
+            mods.insert(key, (location, summary));
         }
     }
 
@@ -642,9 +1161,6 @@ fn inspect_mod_archive(path: &Path) -> Result<ModPackage, String> {
         .into_values()
         .map(|(_, summary)| summary)
         .collect::<Vec<_>>();
-    if mods.is_empty() {
-        return Err("O ZIP não contém pastas de mods compatíveis.".into());
-    }
     if mods
         .iter()
         .map(|mod_info| mod_info.folder_name.to_ascii_lowercase())
@@ -661,7 +1177,7 @@ fn inspect_mod_archive(path: &Path) -> Result<ModPackage, String> {
     })
 }
 
-fn mod_info_root(path: &Path) -> Option<(String, bool)> {
+fn mod_info_root(path: &Path) -> Option<(String, ModInfoLocation)> {
     let components = path
         .components()
         .filter_map(|component| match component {
@@ -670,23 +1186,93 @@ fn mod_info_root(path: &Path) -> Option<(String, bool)> {
         })
         .collect::<Vec<_>>();
 
-    match components.as_slice() {
-        [folder, file] if file.eq_ignore_ascii_case("mod.info") => {
-            Some(((*folder).to_string(), false))
-        }
-        [folder, common, file]
+    let (folder, location) = components.split_first()?;
+    Some(((*folder).to_string(), mod_info_location(location)?))
+}
+
+fn mod_info_location(components: &[&str]) -> Option<ModInfoLocation> {
+    match components {
+        [file] if file.eq_ignore_ascii_case("mod.info") => Some(ModInfoLocation {
+            priority: 1,
+            version: None,
+        }),
+        [common, file]
             if common.eq_ignore_ascii_case("common") && file.eq_ignore_ascii_case("mod.info") =>
         {
-            Some(((*folder).to_string(), true))
+            Some(ModInfoLocation {
+                priority: 0,
+                version: None,
+            })
+        }
+        [version, file] if is_version_folder(version) && file.eq_ignore_ascii_case("mod.info") => {
+            Some(ModInfoLocation {
+                priority: 3,
+                version: Some((*version).to_string()),
+            })
+        }
+        [version, common, file]
+            if is_version_folder(version)
+                && common.eq_ignore_ascii_case("common")
+                && file.eq_ignore_ascii_case("mod.info") =>
+        {
+            Some(ModInfoLocation {
+                priority: 2,
+                version: Some((*version).to_string()),
+            })
         }
         _ => None,
     }
 }
 
+impl ModInfoLocation {
+    fn build_name(&self) -> Option<String> {
+        self.version
+            .as_deref()
+            .and_then(|version| version.split('.').next())
+            .map(str::to_string)
+    }
+}
+
+fn prefers_mod_info(candidate: &ModInfoLocation, current: &ModInfoLocation) -> bool {
+    if candidate.priority != current.priority {
+        return candidate.priority < current.priority;
+    }
+
+    match (&candidate.version, &current.version) {
+        (Some(candidate), Some(current)) => compare_version_paths(candidate, current).is_gt(),
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+fn compare_version_paths(left: &str, right: &str) -> std::cmp::Ordering {
+    let left = left
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or_default())
+        .collect::<Vec<_>>();
+    let right = right
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or_default())
+        .collect::<Vec<_>>();
+    left.cmp(&right)
+}
+
+fn is_version_folder(value: &str) -> bool {
+    value
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_digit())
+        && value
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.')
+}
+
 fn is_safe_mod_folder_name(name: &str) -> bool {
     if name.is_empty()
         || name.trim_end_matches([' ', '.']) != name
-        || name.chars().any(|character| "<>:\"|?*".contains(character))
+        || name
+            .chars()
+            .any(|character| character.is_control() || "<>:\"|?*/\\".contains(character))
         || name.starts_with('.')
     {
         return false;
@@ -701,11 +1287,20 @@ fn is_safe_mod_folder_name(name: &str) -> bool {
         && stem.as_bytes()[3].is_ascii_digit())
 }
 
-fn parse_mod_info(contents: &str, folder_name: String) -> Result<ModInstallSummary, String> {
-    let mut id = None;
-    let mut name = None;
-    let mut version = None;
+fn parse_mod_info(contents: &str, folder_name: String) -> ModInstallSummary {
+    let fields = parse_mod_info_fields(contents);
+    let id = fields.id.unwrap_or_else(|| folder_name.clone());
+    ModInstallSummary {
+        folder_name,
+        id: id.clone(),
+        name: fields.name.unwrap_or(id),
+        version: fields.version,
+        supported_builds: Vec::new(),
+    }
+}
 
+fn parse_mod_info_fields(contents: &str) -> ModInfoFields {
+    let mut fields = ModInfoFields::default();
     for line in contents.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -715,20 +1310,16 @@ fn parse_mod_info(contents: &str, folder_name: String) -> Result<ModInstallSumma
             continue;
         }
         match key.trim().to_ascii_lowercase().as_str() {
-            "id" => id = Some(value.to_string()),
-            "name" => name = Some(value.to_string()),
-            "modversion" => version = Some(value.to_string()),
+            "id" => fields.id = Some(value.to_string()),
+            "name" => fields.name = Some(value.to_string()),
+            "modversion" => fields.version = Some(value.to_string()),
+            "poster" => fields.poster = Some(value.to_string()),
+            "icon" => fields.icon = Some(value.to_string()),
             _ => {}
         }
     }
 
-    let id = id.ok_or_else(|| "Um mod do pacote não tem um ID válido.".to_string())?;
-    Ok(ModInstallSummary {
-        folder_name,
-        name: name.unwrap_or_else(|| id.clone()),
-        id,
-        version,
-    })
+    fields
 }
 
 fn extract_mod_archive<F>(
@@ -1153,6 +1744,98 @@ async fn download_archive(
     Ok(())
 }
 
+async fn fetch_remote_mods_revision() -> Result<RemoteModsRevision, String> {
+    let client = Client::builder()
+        .user_agent("ProjectZomboidLauncher/1.0")
+        .connect_timeout(Duration::from_secs(25))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| "Não foi possível iniciar a verificação do pacote.".to_string())?;
+
+    let mut response = client
+        .get(MODS_DRIVE_DOWNLOAD_URL)
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .await
+        .map_err(|_| "Não foi possível verificar o pacote no Google Drive.".to_string())?;
+
+    if is_html_response(&response) {
+        let html = response
+            .text()
+            .await
+            .map_err(|_| "O Google Drive não respondeu corretamente.".to_string())?;
+        let confirmed_url = parse_confirmation_url(&html, MODS_DRIVE_FILE_ID)?;
+        response = client
+            .get(confirmed_url)
+            .header(RANGE, "bytes=0-0")
+            .send()
+            .await
+            .map_err(|_| "Não foi possível verificar o pacote no Google Drive.".to_string())?;
+    }
+
+    if !response.status().is_success() || is_html_response(&response) {
+        return Err("Não foi possível verificar a versão do pacote no Google Drive.".into());
+    }
+
+    let total = if response.status() == StatusCode::PARTIAL_CONTENT {
+        let content_range = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| "O Google Drive enviou uma resposta inválida.".to_string())?;
+        let (start, total) = parse_content_range(content_range)
+            .ok_or_else(|| "O Google Drive enviou uma resposta inválida.".to_string())?;
+        if start != 0 {
+            return Err("O Google Drive enviou uma resposta incompleta.".into());
+        }
+        total
+    } else {
+        response.content_length().unwrap_or(0)
+    };
+
+    if total == 0 {
+        return Err("O Google Drive não informou o tamanho do pacote.".into());
+    }
+
+    let fingerprint = package_revision(&response, total)
+        .ok_or_else(|| "O Google Drive não informou a versão do pacote.".to_string())?;
+    Ok(RemoteModsRevision {
+        fingerprint,
+        modified_at: package_modified_time(&response),
+    })
+}
+
+fn package_revision(response: &Response, total: u64) -> Option<String> {
+    let etag = response
+        .headers()
+        .get(ETAG)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty());
+    let modified = response
+        .headers()
+        .get(LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty());
+
+    match (etag, modified) {
+        (Some(etag), _) => Some(format!("etag:{etag};size:{total}")),
+        (None, Some(modified)) => Some(format!("modified:{modified};size:{total}")),
+        (None, None) => None,
+    }
+}
+
+fn package_modified_time(response: &Response) -> Option<SystemTime> {
+    let modified = response
+        .headers()
+        .get(LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())?;
+    let timestamp = DateTime::parse_from_rfc2822(modified).ok()?.timestamp();
+    if timestamp < 0 {
+        return None;
+    }
+    UNIX_EPOCH.checked_add(Duration::from_secs(timestamp as u64))
+}
+
 fn is_html_response(response: &Response) -> bool {
     response
         .headers()
@@ -1386,10 +2069,19 @@ fn emit_progress(app: &AppHandle, stage: &str, completed: u64, total: u64) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            app.handle()
+                .plugin(tauri_plugin_updater::Builder::new().build())?;
+            Ok(())
+        })
         .manage(InstallControl::default())
         .invoke_handler(tauri::generate_handler![
             get_status,
             get_mods_path,
+            get_installed_mods,
+            check_mods_package_update,
+            get_installed_mod_thumbnail,
+            remove_installed_mods,
             set_install_dir,
             install_game,
             install_mods,

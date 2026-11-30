@@ -22,3 +22,7 @@ Comandos: npm install, npm run tauri dev e npm run tauri build.
 O instalador NSIS é gerado em src-tauri/target/release/bundle/nsis. Ele é instalado para o usuário atual. O Tauri usa o WebView2 do Windows e verifica esse componente durante a instalação do launcher.
 
 O launcher não está assinado digitalmente. O SmartScreen pode exibir um aviso na primeira execução; confira se o instalador veio da fonte esperada.
+
+## Publicar uma atualização
+
+Atualize a versão em `src-tauri/tauri.conf.json`, envie uma tag `v<versão>` correspondente e o GitHub Actions compilará o instalador assinado, publicará a release e atualizará `latest.json`. A chave privada de assinatura fica no segredo `TAURI_SIGNING_PRIVATE_KEY` do repositório; a chave pública já está configurada no app.

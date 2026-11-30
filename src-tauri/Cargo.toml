@@ -17,6 +17,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 fs2 = "0.4"
 futures-util = "0.3"
 regex = "1"
@@ -25,6 +27,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2.12", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-updater = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "sync", "time"] }
 zip = { version = "9.9", default-features = false, features = ["aes-crypto", "deflate"] }
 

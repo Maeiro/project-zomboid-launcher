@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { check, type Update as TauriUpdate } from "@tauri-apps/plugin-updater";
 import heroImage from "./assets/pz-hero.webp";
 import logoImage from "./assets/pz-logo.png";
 import "./App.css";
@@ -13,7 +14,7 @@ type LauncherStatus = {
 };
 
 type InstallProgress = {
-  stage: "downloading" | "extracting" | "installing" | "complete";
+  stage: "downloading" | "extracting" | "installing" | "removing" | "complete";
   completed: number;
   total: number;
 };
@@ -23,9 +24,70 @@ type ModInstallSummary = {
   id: string;
   name: string;
   version: string | null;
+  supportedBuilds: string[];
+};
+
+type InstalledMod = ModInstallSummary & {
+  hasThumbnail: boolean;
+  inLastPackage: boolean;
+};
+
+type InstalledModsSnapshot = {
+  mods: InstalledMod[];
+  packageKnown: boolean;
+};
+
+type InstallModsResult = {
+  mods: ModInstallSummary[];
+  packageManifestSaved: boolean;
+};
+
+type ModPackageUpdateStatus = {
+  state: "unknown" | "upToDate" | "updateAvailable" | "unavailable";
+};
+
+type RemoveModsResult = {
+  removed: string[];
+  failed: { folderName: string; reason: string }[];
 };
 
 type Page = "game" | "mods";
+type Operation = Page | "remove" | null;
+type ModFilter = "all" | "package" | "outside";
+type AppUpdateState = "checking" | "current" | "available" | "installing" | "restarting" | "error";
+
+const previewMods: InstalledModsSnapshot = {
+  packageKnown: true,
+  mods: [
+    {
+      folderName: "FieldRepairs",
+      id: "FieldRepairs",
+      name: "Field Repairs",
+      version: "1.3.1",
+      supportedBuilds: ["42"],
+      hasThumbnail: false,
+      inLastPackage: true,
+    },
+    {
+      folderName: "ZombieBuddy",
+      id: "ZombieBuddy",
+      name: "ZombieBuddy",
+      version: "0.3.0",
+      supportedBuilds: ["41", "42"],
+      hasThumbnail: false,
+      inLastPackage: true,
+    },
+    {
+      folderName: "ExtraDecor",
+      id: "ExtraDecor",
+      name: "Extra Decor",
+      version: null,
+      supportedBuilds: ["42"],
+      hasThumbnail: false,
+      inLastPackage: false,
+    },
+  ],
+};
 
 function formatFileSize(bytes: number) {
   const gigabyte = 1_000_000_000;
@@ -59,16 +121,128 @@ function App() {
     previewMode ? "C:\\Users\\Usuario\\Zomboid\\mods" : null,
   );
   const [page, setPage] = useState<Page>(modsPreview ? "mods" : "game");
+  const [modsLibrary, setModsLibrary] = useState<InstalledModsSnapshot | null>(
+    modsPreview ? previewMods : null,
+  );
+  const [modsLoading, setModsLoading] = useState(false);
+  const [packageVersion, setPackageVersion] = useState<ModPackageUpdateStatus>(
+    modsPreview ? { state: "updateAvailable" } : { state: "unknown" },
+  );
+  const [checkingPackageVersion, setCheckingPackageVersion] = useState(false);
+  const [showOutdatedModsPrompt, setShowOutdatedModsPrompt] = useState(false);
+  const packageCheckPromiseRef = useRef<Promise<ModPackageUpdateStatus> | null>(null);
+  const [appUpdateState, setAppUpdateState] = useState<AppUpdateState>(previewMode ? "current" : "checking");
+  const [availableAppUpdate, setAvailableAppUpdate] = useState<TauriUpdate | null>(null);
+  const [appUpdateError, setAppUpdateError] = useState("");
+  const [appUpdateProgress, setAppUpdateProgress] = useState<number | null>(null);
+  const appUpdateCheckRef = useRef<Promise<void> | null>(null);
   const [progress, setProgress] = useState<InstallProgress | null>(null);
-  const [operation, setOperation] = useState<Page | null>(null);
+  const [operation, setOperation] = useState<Operation>(null);
   const [launching, setLaunching] = useState(preview === "launching");
   const [cancelling, setCancelling] = useState(false);
   const [message, setMessage] = useState("");
-  const [messageType, setMessageType] = useState<"error" | "success">("success");
+  const [messageType, setMessageType] = useState<"error" | "success" | "warning">("success");
 
   async function refreshStatus() {
     const next = await invoke<LauncherStatus>("get_status");
     setStatus(next);
+  }
+
+  async function refreshInstalledMods() {
+    setModsLoading(true);
+    try {
+      const snapshot = await invoke<InstalledModsSnapshot>("get_installed_mods");
+      setModsLibrary(snapshot);
+    } finally {
+      setModsLoading(false);
+    }
+  }
+
+  async function checkPackageVersion(): Promise<ModPackageUpdateStatus> {
+    if (previewMode) return packageVersion;
+    if (packageCheckPromiseRef.current) return packageCheckPromiseRef.current;
+
+    setCheckingPackageVersion(true);
+    const request = invoke<ModPackageUpdateStatus>("check_mods_package_update")
+      .catch(() => ({ state: "unavailable" }) as const)
+      .then((status) => {
+        setPackageVersion(status);
+        return status;
+      });
+    packageCheckPromiseRef.current = request;
+
+    try {
+      return await request;
+    } finally {
+      packageCheckPromiseRef.current = null;
+      setCheckingPackageVersion(false);
+    }
+  }
+
+  function checkAppUpdate(): Promise<void> {
+    if (previewMode) return Promise.resolve();
+    if (appUpdateCheckRef.current) return appUpdateCheckRef.current;
+
+    setAppUpdateState("checking");
+    setAppUpdateError("");
+    const request = check()
+      .then((update) => {
+        setAvailableAppUpdate(update);
+        setAppUpdateProgress(null);
+        setAppUpdateState(update ? "available" : "current");
+      })
+      .catch((error: unknown) => {
+        setAvailableAppUpdate(null);
+        setAppUpdateError(String(error));
+        setAppUpdateState("error");
+      })
+      .finally(() => {
+        appUpdateCheckRef.current = null;
+      });
+    appUpdateCheckRef.current = request;
+    return request;
+  }
+
+  async function installAppUpdate() {
+    if (!availableAppUpdate || import.meta.env.DEV || appUpdateState === "installing") return;
+
+    setAppUpdateError("");
+    setAppUpdateProgress(null);
+    setAppUpdateState("installing");
+    let downloadedBytes = 0;
+    let contentLength = 0;
+
+    try {
+      await availableAppUpdate.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          contentLength = event.data.contentLength ?? 0;
+          setAppUpdateProgress(contentLength > 0 ? 0 : null);
+        } else if (event.event === "Progress") {
+          downloadedBytes += event.data.chunkLength;
+          if (contentLength > 0) {
+            setAppUpdateProgress(Math.min(100, Math.round((downloadedBytes / contentLength) * 100)));
+          }
+        } else {
+          setAppUpdateProgress(100);
+        }
+      });
+      setAppUpdateState("restarting");
+    } catch (error) {
+      setAppUpdateError(String(error));
+      setAppUpdateState("available");
+    }
+  }
+
+  function handleAppUpdateClick() {
+    if (appUpdateState === "available") {
+      void installAppUpdate();
+    } else {
+      void checkAppUpdate();
+    }
+  }
+
+  async function refreshMods() {
+    await Promise.all([refreshInstalledMods(), checkPackageVersion()]);
   }
 
   useEffect(() => {
@@ -89,6 +263,8 @@ function App() {
       setMessageType("error");
     });
     invoke<string>("get_mods_path").then(setModsPath).catch(() => setModsPath(null));
+    void checkPackageVersion();
+    void checkAppUpdate();
 
     return () => {
       disposed = true;
@@ -115,20 +291,34 @@ function App() {
     }
   }
 
+  async function launchInstalledGame() {
+    const startedAt = Date.now();
+    setLaunching(true);
+    try {
+      await invoke("launch_game");
+      const remaining = 5000 - (Date.now() - startedAt);
+      if (remaining > 0) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, remaining));
+      }
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setLaunching(false);
+    }
+  }
+
   async function start() {
     setMessage("");
     if (status?.installed) {
-      const startedAt = Date.now();
       setLaunching(true);
       try {
-        await invoke("launch_game");
-        const remaining = 5000 - (Date.now() - startedAt);
-        if (remaining > 0) {
-          await new Promise<void>((resolve) => window.setTimeout(resolve, remaining));
+        const latestPackage = await checkPackageVersion();
+        if (latestPackage.state === "updateAvailable") {
+          setShowOutdatedModsPrompt(true);
+          return;
         }
-      } catch (error) {
-        setMessage(String(error));
-        setMessageType("error");
+        await launchInstalledGame();
       } finally {
         setLaunching(false);
       }
@@ -165,10 +355,20 @@ function App() {
     setCancelling(false);
     setProgress({ stage: "downloading", completed: 0, total: 0 });
     try {
-      const mods = await invoke<ModInstallSummary[]>("install_mods");
-      const names = mods.map((mod) => mod.name || mod.id).join(", ");
-      setMessage(mods.length === 1 ? `${names} instalado com sucesso.` : `${mods.length} mods instalados: ${names}.`);
-      setMessageType("success");
+      const result = await invoke<InstallModsResult>("install_mods");
+      const message = result.mods.length === 0
+        ? "O pacote está vazio. Os mods que já estão instalados foram mantidos."
+        : `${result.mods.length} mods do pacote foram instalados ou atualizados.`;
+      setMessage(result.packageManifestSaved
+        ? message
+        : `${message} Não foi possível atualizar o filtro do pacote.`);
+      setMessageType(result.packageManifestSaved ? "success" : "warning");
+      try {
+        await refreshMods();
+      } catch {
+        setMessage((current) => `${current} Não foi possível atualizar a biblioteca agora.`);
+        setMessageType("warning");
+      }
     } catch (error) {
       const text = String(error);
       setMessage(
@@ -180,6 +380,56 @@ function App() {
     } finally {
       setOperation(null);
       setCancelling(false);
+      setProgress(null);
+    }
+  }
+
+  function updateModsBeforeLaunch() {
+    setShowOutdatedModsPrompt(false);
+    setPage("mods");
+    setMessage("");
+    void installMods();
+  }
+
+  function launchWithoutUpdatingMods() {
+    setShowOutdatedModsPrompt(false);
+    void launchInstalledGame();
+  }
+
+  async function removeMods(folderNames: string[]): Promise<RemoveModsResult> {
+    setMessage("");
+    setOperation("remove");
+    setProgress({ stage: "removing", completed: 0, total: folderNames.length });
+    try {
+      const result = await invoke<RemoveModsResult>("remove_installed_mods", {
+        folderNames,
+      });
+      let listRefreshFailed = false;
+      try {
+        await refreshInstalledMods();
+      } catch {
+        listRefreshFailed = true;
+      }
+      if (result.failed.length === 0) {
+        setMessage(`${result.removed.length} ${result.removed.length === 1 ? "mod removido" : "mods removidos"} da pasta local.`);
+        setMessageType(listRefreshFailed ? "warning" : "success");
+      } else if (result.removed.length > 0) {
+        setMessage(`${result.removed.length} removidos. Falha em: ${result.failed.map((item) => `${item.folderName} (${item.reason})`).join("; ")}.`);
+        setMessageType("warning");
+      } else {
+        setMessage(`Não foi possível remover os mods selecionados: ${result.failed.map((item) => `${item.folderName} (${item.reason})`).join("; ")}`);
+        setMessageType("error");
+      }
+      if (listRefreshFailed) {
+        setMessage((current) => `${current} Não foi possível atualizar a lista agora.`);
+      }
+      return result;
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+      throw error;
+    } finally {
+      setOperation(null);
       setProgress(null);
     }
   }
@@ -196,14 +446,50 @@ function App() {
   }
 
   const busy = operation !== null;
+  const appUpdating = appUpdateState === "installing" || appUpdateState === "restarting";
+  const appUpdateLabel = appUpdateState === "checking"
+    ? "Verificando atualizações..."
+    : appUpdateState === "available"
+      ? import.meta.env.DEV
+        ? `Versão ${availableAppUpdate?.version} disponível`
+        : `Atualizar para ${availableAppUpdate?.version}`
+      : appUpdateState === "installing"
+        ? appUpdateProgress === null
+          ? "Baixando atualização..."
+          : appUpdateProgress >= 100
+            ? "Instalando atualização..."
+            : `Baixando atualização · ${appUpdateProgress}%`
+        : appUpdateState === "restarting"
+          ? "Reiniciando launcher..."
+          : appUpdateState === "error"
+            ? "Tentar novamente"
+            : "Launcher atualizado";
+  const appUpdateTitle = appUpdateError
+    ? `Falha na atualização: ${appUpdateError}`
+    : appUpdateState === "available"
+      ? import.meta.env.DEV
+        ? "Há uma versão nova. Instale-a pelo launcher compilado; versões de desenvolvimento não são atualizadas."
+        : availableAppUpdate?.body ?? `Versão ${availableAppUpdate?.version} disponível.`
+      : appUpdateState === "current"
+        ? "O launcher está atualizado. Clique para verificar novamente."
+        : "Verificando atualizações do launcher no GitHub.";
   const percent = progressPercent(progress);
   const progressTitle = progress?.stage === "installing"
     ? "Atualizando a pasta de mods"
+    : progress?.stage === "removing"
+      ? "Removendo mods selecionados"
     : progress?.stage === "extracting"
       ? operation === "mods" ? "Extraindo mods" : "Preparando os arquivos"
       : operation === "mods" ? "Baixando mods" : "Baixando o pacote";
+  const homePackageVersion = packageVersionDisplay(packageVersion, checkingPackageVersion);
   const buttonLabel = launching
     ? "Iniciando o jogo..."
+    : checkingPackageVersion && page === "game" && status?.installed
+      ? "Verificando mods..."
+    : operation === "mods"
+      ? "Atualizando mods..."
+    : operation === "remove"
+      ? "Removendo mods..."
     : busy
       ? progress?.stage === "installing"
         ? "Finalizando..."
@@ -224,52 +510,102 @@ function App() {
           <span className="brand-divider" />
           <span className="launcher-label">LAUNCHER</span>
         </div>
-        <nav className="section-tabs" role="tablist" aria-label="Seções do launcher">
+        <div className="topbar-actions">
+          <nav className="section-tabs" role="tablist" aria-label="Seções do launcher">
+            <button
+              className={"section-tab " + (page === "game" ? "active" : "")}
+              type="button"
+              role="tab"
+              aria-selected={page === "game"}
+              onClick={() => {
+                setPage("game");
+                setMessage("");
+              }}
+              disabled={busy || launching || appUpdating}
+            >
+              Jogo
+            </button>
+            <button
+              className={"section-tab " + (page === "mods" ? "active" : "")}
+              type="button"
+              role="tab"
+              aria-selected={page === "mods"}
+              onClick={() => {
+                setPage("mods");
+                setMessage("");
+                if (!previewMode) {
+                  void refreshMods().catch((error) => {
+                    setMessage(String(error));
+                    setMessageType("error");
+                  });
+                }
+              }}
+              disabled={busy || launching || appUpdating}
+            >
+              Mods
+            </button>
+          </nav>
           <button
-            className={"section-tab " + (page === "game" ? "active" : "")}
+            className={`app-update-button ${appUpdateState}`}
             type="button"
-            role="tab"
-            aria-selected={page === "game"}
-            onClick={() => {
-              setPage("game");
-              setMessage("");
-            }}
-            disabled={busy || launching}
+            onClick={handleAppUpdateClick}
+            disabled={appUpdateState === "checking" || appUpdating || (appUpdateState === "available" && (import.meta.env.DEV || busy || launching))}
+            aria-busy={appUpdateState === "checking" || appUpdating}
+            title={appUpdateTitle}
           >
-            Jogo
+            {appUpdateState === "checking" || appUpdating ? (
+              <span className="button-spinner small" aria-hidden="true" />
+            ) : appUpdateState === "available" ? (
+              <DownloadIcon />
+            ) : appUpdateState === "current" ? (
+              <span className="app-update-check" aria-hidden="true">✓</span>
+            ) : (
+              <RefreshIcon />
+            )}
+            <span aria-live="polite">{appUpdateLabel}</span>
           </button>
-          <button
-            className={"section-tab " + (page === "mods" ? "active" : "")}
-            type="button"
-            role="tab"
-            aria-selected={page === "mods"}
-            onClick={() => {
-              setPage("mods");
-              setMessage("");
-            }}
-            disabled={busy || launching}
-          >
-            Mods
-          </button>
-        </nav>
+        </div>
       </header>
 
-      <section className="content">
+      <section className={"content " + (page === "mods" ? "mods-content" : "")}>
         <img className="scene-backdrop" src={heroImage} alt="" aria-hidden="true" />
+        {page === "mods" ? (
+          <ModsLibrary
+            modsPath={modsPath}
+            snapshot={modsLibrary}
+            loading={modsLoading}
+            busy={busy}
+            appUpdating={appUpdating}
+            operation={operation}
+            progress={progress}
+            progressTitle={progressTitle}
+            percent={percent}
+            message={message}
+            messageType={messageType}
+            cancelling={cancelling}
+            previewMode={previewMode}
+            packageVersion={packageVersion}
+            checkingPackageVersion={checkingPackageVersion}
+            onRefresh={() => {
+              void refreshMods().catch((error) => {
+                setMessage(String(error));
+                setMessageType("error");
+              });
+            }}
+            onCheckPackageVersion={() => void checkPackageVersion()}
+            onInstall={() => void installMods()}
+            onCancel={() => void cancel()}
+            onRemove={removeMods}
+          />
+        ) : (
         <section
           className="launch-panel"
-          aria-label={page === "mods" ? "Instalação de mods" : "Project Zomboid"}
+          aria-label="Project Zomboid"
         >
           <div className="launch-status">
-            {page === "game" && (
-              <span className={"state-dot " + (status?.installed ? "ready" : "")} />
-            )}
+            <span className={"state-dot " + (status?.installed ? "ready" : "")} />
             <h1 className="panel-title">
-              {page === "mods"
-                ? "Mods do pacote"
-                : status?.installed
-                  ? "Pronto para jogar"
-                  : "Instale o jogo"}
+              {status?.installed ? "Pronto para jogar" : "Instale o jogo"}
             </h1>
           </div>
           <div className="folder-row">
@@ -280,22 +616,43 @@ function App() {
               </svg>
             </div>
             <div className="folder-copy">
-              <span>{page === "mods" ? "Pasta de mods" : "Pasta do jogo"}</span>
-              <strong title={page === "mods" ? modsPath ?? undefined : status?.installDir}>
-                {page === "mods" ? modsPath ?? "Carregando..." : status?.installDir ?? "Carregando..."}
-              </strong>
+              <span>Pasta do jogo</span>
+              <strong title={status?.installDir}>{status?.installDir ?? "Carregando..."}</strong>
             </div>
-            {page === "game" && (
-              <button
-                className="folder-button"
-                type="button"
-                onClick={chooseFolder}
-                disabled={busy || launching || previewMode}
-                aria-label="Escolher pasta do jogo"
-              >
-                Alterar
-              </button>
-            )}
+            <button
+              className="folder-button"
+              type="button"
+              onClick={chooseFolder}
+              disabled={busy || launching || appUpdating || previewMode}
+              aria-label="Escolher pasta do jogo"
+            >
+              Alterar
+            </button>
+          </div>
+
+          <div
+            className={`package-version-status home-package-version ${homePackageVersion.tone}`}
+            role="status"
+            aria-live="polite"
+          >
+            <span className="package-version-mark" aria-hidden="true">
+              {checkingPackageVersion ? <span className="button-spinner small" /> : homePackageVersion.mark}
+            </span>
+            <span className="package-version-copy">
+              <strong>{homePackageVersion.title}</strong>
+              <small>{homePackageVersion.description}</small>
+              <small className="home-mods-caution">Feche o jogo antes de atualizar.</small>
+            </span>
+            <button
+              className="home-mods-update-button"
+              type="button"
+              onClick={() => void installMods()}
+              disabled={!modsPath || checkingPackageVersion || busy || appUpdating || previewMode}
+              aria-busy={operation === "mods"}
+            >
+              <span>{operation === "mods" ? "Atualizando..." : "Atualizar mods"}</span>
+              {operation === "mods" ? <span className="button-spinner small" aria-hidden="true" /> : <DownloadIcon />}
+            </button>
           </div>
 
           {busy && progress && (
@@ -316,9 +673,9 @@ function App() {
                 <span style={{ width: percent + "%" }} />
               </div>
               <div className="progress-meta">
-                {progress.stage === "installing" ? (
+                {progress.stage === "installing" || progress.stage === "removing" ? (
                   <span>
-                    {progress.completed} de {progress.total} mods atualizados
+                    {progress.completed} de {progress.total} mods {progress.stage === "removing" ? "removidos" : "atualizados"}
                   </span>
                 ) : (
                   <>
@@ -334,8 +691,8 @@ function App() {
           )}
 
           {message && (
-            <div className={"message " + messageType} role="status">
-              <span className="message-mark">{messageType === "error" ? "!" : "✓"}</span>
+            <div className={"message " + messageType} role={messageType === "error" ? "alert" : "status"}>
+              <span className="message-mark">{messageType === "success" ? "✓" : "!"}</span>
               <span>{message}</span>
             </div>
           )}
@@ -344,16 +701,16 @@ function App() {
             <button
               className="primary-button"
               type="button"
-              onClick={page === "mods" ? installMods : start}
-              disabled={page === "mods" ? !modsPath || busy || launching || previewMode : !status || busy || launching || previewMode}
-              aria-busy={busy || launching}
+              onClick={start}
+              disabled={!status || busy || launching || checkingPackageVersion || appUpdating || previewMode}
+              aria-busy={busy || launching || checkingPackageVersion || appUpdating}
             >
               <span aria-live="polite">{buttonLabel}</span>
-              {launching && page === "game" ? (
+              {launching || operation === "mods" || (checkingPackageVersion && page === "game" && status?.installed) ? (
                 <span className="button-spinner" aria-hidden="true" />
               ) : (
                 <svg viewBox="0 0 24 24" aria-hidden="true">
-                  {page === "game" && status?.installed ? (
+                  {status?.installed ? (
                     <path d="m9 5 10 7-10 7z" />
                   ) : (
                     <path d="M12 3v12m-5-5 5 5 5-5M5 17v3h14v-3" />
@@ -361,12 +718,12 @@ function App() {
                 </svg>
               )}
             </button>
-            {busy && (
+            {busy && operation !== "remove" && (
               <button
                 className="cancel-button"
                 type="button"
                 onClick={cancel}
-                disabled={cancelling || progress?.stage === "installing"}
+              disabled={cancelling || appUpdating || progress?.stage === "installing"}
               >
                 {progress?.stage === "installing"
                   ? "Finalizando..."
@@ -377,16 +734,453 @@ function App() {
             )}
           </div>
 
-          {page === "game" && !status?.installed && !busy && (
+          {!status?.installed && !busy && (
             <p className="storage-note">5,2 GB para baixar · 16 GB livres</p>
           )}
-          {page === "mods" && !busy && (
-            <p className="storage-note">Feche o jogo antes de instalar ou atualizar mods.</p>
-          )}
         </section>
+        )}
       </section>
+      {showOutdatedModsPrompt && (
+        <div className="modal-backdrop">
+          <section
+            className="outdated-package-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="outdated-package-title"
+          >
+            <span className="mods-eyebrow">ATUALIZAÇÃO RECOMENDADA</span>
+            <h2 id="outdated-package-title">Há uma versão nova dos mods</h2>
+            <p>
+              O pacote instalado está desatualizado. Recomendamos atualizar os mods antes de jogar para evitar problemas de compatibilidade.
+            </p>
+            <div className="modal-actions">
+              <button className="folder-button" type="button" onClick={() => setShowOutdatedModsPrompt(false)}>
+                Voltar
+              </button>
+              <button className="folder-button play-outdated-button" type="button" onClick={launchWithoutUpdatingMods}>
+                Jogar assim mesmo
+              </button>
+              <button className="primary-button update-before-play-button" type="button" onClick={updateModsBeforeLaunch}>
+                Atualizar mods
+                <DownloadIcon />
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </main>
   );
+}
+
+type ModsLibraryProps = {
+  modsPath: string | null;
+  snapshot: InstalledModsSnapshot | null;
+  loading: boolean;
+  busy: boolean;
+  appUpdating: boolean;
+  operation: Operation;
+  progress: InstallProgress | null;
+  progressTitle: string;
+  percent: number;
+  message: string;
+  messageType: "error" | "success" | "warning";
+  cancelling: boolean;
+  previewMode: boolean;
+  packageVersion: ModPackageUpdateStatus;
+  checkingPackageVersion: boolean;
+  onRefresh: () => void;
+  onCheckPackageVersion: () => void;
+  onInstall: () => void;
+  onCancel: () => void;
+  onRemove: (folderNames: string[]) => Promise<RemoveModsResult>;
+};
+
+function ModsLibrary({
+  modsPath,
+  snapshot,
+  loading,
+  busy,
+  appUpdating,
+  operation,
+  progress,
+  progressTitle,
+  percent,
+  message,
+  messageType,
+  cancelling,
+  previewMode,
+  packageVersion,
+  checkingPackageVersion,
+  onRefresh,
+  onCheckPackageVersion,
+  onInstall,
+  onCancel,
+  onRemove,
+}: ModsLibraryProps) {
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<ModFilter>("all");
+  const [selectedFolders, setSelectedFolders] = useState<string[]>([]);
+  const [pendingRemoval, setPendingRemoval] = useState<InstalledMod[] | null>(null);
+  const visibleSelectionRef = useRef<HTMLInputElement>(null);
+  const mods = snapshot?.mods ?? [];
+  const filteredMods = useMemo(() => {
+    const search = query.trim().toLocaleLowerCase();
+    return mods.filter((mod) => {
+      const matchesSearch = !search
+        || [mod.name, mod.id, mod.folderName, mod.version ?? ""]
+          .some((value) => value.toLocaleLowerCase().includes(search));
+      const matchesFilter = filter === "all"
+        || (filter === "package" && mod.inLastPackage)
+        || (filter === "outside" && !mod.inLastPackage);
+      return matchesSearch && matchesFilter;
+    });
+  }, [filter, mods, query]);
+  const selectedVisibleCount = filteredMods.filter((mod) => selectedFolders.includes(mod.folderName)).length;
+  const allVisibleSelected = filteredMods.length > 0
+    && selectedVisibleCount === filteredMods.length;
+  const selectedMods = mods.filter((mod) => selectedFolders.includes(mod.folderName));
+  const versionDisplay = packageVersionDisplay(packageVersion, checkingPackageVersion);
+
+  useEffect(() => {
+    if (visibleSelectionRef.current) {
+      visibleSelectionRef.current.indeterminate = selectedVisibleCount > 0 && !allVisibleSelected;
+    }
+  }, [allVisibleSelected, selectedVisibleCount]);
+
+  useEffect(() => {
+    setSelectedFolders((current) => {
+      const next = current.filter((folder) => mods.some((mod) => mod.folderName === folder));
+      return next.length === current.length ? current : next;
+    });
+  }, [mods]);
+
+  useEffect(() => {
+    if (!snapshot?.packageKnown) setFilter("all");
+  }, [snapshot?.packageKnown]);
+
+  function toggleVisibleSelection() {
+    const visibleFolders = filteredMods.map((mod) => mod.folderName);
+    setSelectedFolders((current) => {
+      if (allVisibleSelected) {
+        return current.filter((folder) => !visibleFolders.includes(folder));
+      }
+      return [...new Set([...current, ...visibleFolders])];
+    });
+  }
+
+  function toggleModSelection(folderName: string) {
+    setSelectedFolders((current) => current.includes(folderName)
+      ? current.filter((folder) => folder !== folderName)
+      : [...current, folderName]);
+  }
+
+  async function confirmRemoval() {
+    if (!pendingRemoval?.length) return;
+    const folders = pendingRemoval.map((mod) => mod.folderName);
+    setPendingRemoval(null);
+    try {
+      const result = await onRemove(folders);
+      setSelectedFolders((current) => current.filter((folder) => !result.removed.includes(folder)));
+    } catch {
+      return;
+    }
+  }
+
+  return (
+    <section className="mods-library" aria-label="Biblioteca de mods instalados">
+      <div className="mods-heading">
+        <div>
+          <span className="mods-eyebrow">PASTA DO PERFIL</span>
+          <h1>Mods instalados</h1>
+          <span className="mods-count">
+            {loading ? "Lendo a pasta de mods…" : `${mods.length} ${mods.length === 1 ? "mod instalado" : "mods instalados"}`}
+          </span>
+        </div>
+        <button className="folder-button refresh-mods" type="button" onClick={onRefresh} disabled={loading || checkingPackageVersion || busy || appUpdating || previewMode}>
+          {loading ? <span className="button-spinner small" aria-hidden="true" /> : <RefreshIcon />}
+          Atualizar lista
+        </button>
+      </div>
+
+      <div className="mods-path-row">
+        <div className="folder-icon" aria-hidden="true"><FolderIcon /></div>
+        <div className="folder-copy">
+          <span>Pasta de mods</span>
+          <strong title={modsPath ?? undefined}>{modsPath ?? "Carregando caminho…"}</strong>
+        </div>
+      </div>
+
+      <div className="mods-package-row">
+        <div className="package-row-copy">
+          <div className={`package-version-status ${versionDisplay.tone}`} role="status" aria-live="polite">
+            <span className="package-version-mark" aria-hidden="true">
+              {checkingPackageVersion ? <span className="button-spinner small" /> : versionDisplay.mark}
+            </span>
+            <span className="package-version-copy">
+              <strong>{versionDisplay.title}</strong>
+              <small>{versionDisplay.description}</small>
+            </span>
+            {(packageVersion.state !== "unknown" || checkingPackageVersion) && (
+              <button
+                className="check-package-button"
+                type="button"
+                onClick={onCheckPackageVersion}
+                disabled={checkingPackageVersion || busy || appUpdating || previewMode}
+              >
+                Verificar
+              </button>
+            )}
+          </div>
+          <p>Atualize todos os mods do pacote. Os que saírem dele continuam instalados até você removê-los aqui.</p>
+        </div>
+        <div className="actions">
+          <button
+            className="primary-button"
+            type="button"
+            onClick={onInstall}
+            disabled={!modsPath || checkingPackageVersion || busy || appUpdating || previewMode}
+            aria-busy={operation === "mods"}
+          >
+            <span>{operation === "mods" ? "Atualizando mods..." : "Instalar / atualizar pacote"}</span>
+            {operation === "mods" ? <span className="button-spinner" aria-hidden="true" /> : <DownloadIcon />}
+          </button>
+          {busy && operation !== "remove" && (
+            <button className="cancel-button" type="button" onClick={onCancel} disabled={operation === "game" || progress?.stage === "installing"}>
+              {cancellingLabel(operation, progress, cancelling)}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {busy && progress && (
+        <div className="progress-panel">
+          <div className="progress-heading">
+            <span>{progressTitle}</span>
+            <strong>{progress.total > 0 ? `${percent}%` : "..."}</strong>
+          </div>
+          <div className="progress-track" role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100} aria-label={progressTitle}>
+            <span style={{ width: percent + "%" }} />
+          </div>
+          <div className="progress-meta">
+            {progress.stage === "installing" || progress.stage === "removing" ? (
+              <span>{progress.completed} de {progress.total} mods {progress.stage === "removing" ? "removidos" : "atualizados"}</span>
+            ) : (
+              <>
+                <span>{formatFileSize(progress.completed)} {progress.stage === "extracting" ? "extraídos" : "baixados"}</span>
+                <span>{progress.total > 0 ? formatFileSize(progress.total) : ""}</span>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {message && (
+        <div className={`message ${messageType}`} role={messageType === "error" ? "alert" : "status"}>
+          <span className="message-mark">{messageType === "success" ? "✓" : "!"}</span>
+          <span>{message}</span>
+        </div>
+      )}
+
+      <div className="mods-controls">
+        <div className="mod-search">
+          <SearchIcon />
+          <input aria-label="Buscar mods instalados" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Buscar por nome, ID ou pasta" />
+          {query && <button type="button" onClick={() => setQuery("")} aria-label="Limpar busca"><CloseIcon /></button>}
+        </div>
+        <select value={filter} onChange={(event) => setFilter(event.target.value as ModFilter)} aria-label="Filtrar mods instalados">
+          <option value="all">Todos os mods</option>
+          <option value="package" disabled={!snapshot?.packageKnown}>No último pacote</option>
+          <option value="outside" disabled={!snapshot?.packageKnown}>Fora do último pacote</option>
+        </select>
+        <span className="mods-result-count">
+          {filteredMods.length} {filteredMods.length === 1 ? "resultado" : "resultados"}
+          {snapshot?.packageKnown ? ` · ${selectedFolders.length} selecionados` : " · sincronize o pacote para filtrar por inclusão"}
+        </span>
+        <button className="remove-selected-button" type="button" onClick={() => setPendingRemoval(selectedMods)} disabled={!selectedMods.length || busy || appUpdating || previewMode}>
+          <TrashIcon /> Remover selecionados
+        </button>
+      </div>
+
+      <div className="installed-mod-list" aria-live="polite">
+        {filteredMods.length > 0 && (
+          <div className="installed-mod-head">
+            <input
+              ref={visibleSelectionRef}
+              type="checkbox"
+              checked={allVisibleSelected}
+              onChange={toggleVisibleSelection}
+              disabled={busy || appUpdating || previewMode || filteredMods.length === 0}
+              aria-label="Selecionar todos os mods visíveis"
+              title="Selecionar todos os mods visíveis"
+            />
+            <span />
+            <span>Mod</span>
+            <span>Builds</span>
+            <span>Pacote</span>
+          </div>
+        )}
+        {loading ? (
+          <div className="mods-empty"><span className="button-spinner" aria-hidden="true" /><strong>Carregando mods instalados…</strong></div>
+        ) : filteredMods.length === 0 ? (
+          <div className="mods-empty">
+            <FolderIcon />
+            <strong>{mods.length ? "Nenhum mod corresponde ao filtro" : "Nenhum mod encontrado nesta pasta"}</strong>
+            <span>Instale mods pelo pacote ou confira a pasta indicada acima.</span>
+          </div>
+        ) : filteredMods.map((mod) => (
+          <label className={`installed-mod-card ${selectedFolders.includes(mod.folderName) ? "selected" : ""}`} key={mod.folderName}>
+            <input
+              type="checkbox"
+              checked={selectedFolders.includes(mod.folderName)}
+              onChange={() => toggleModSelection(mod.folderName)}
+              disabled={busy || appUpdating || previewMode}
+              aria-label={`Selecionar ${mod.name}`}
+            />
+            <InstalledModThumbnail mod={mod} previewMode={previewMode} />
+            <span className="installed-mod-copy">
+              <strong title={mod.name}>{mod.name}</strong>
+              <small title={`${mod.id} · ${mod.folderName}`}>{mod.id} · {mod.folderName}{mod.version ? ` · v${mod.version}` : ""}</small>
+            </span>
+            <span className="build-list">
+              {mod.supportedBuilds.length ? mod.supportedBuilds.map((build) => `B${build}`).join(" · ") : "Não indicado"}
+            </span>
+            <span className={`package-badge ${snapshot?.packageKnown ? mod.inLastPackage ? "in-package" : "outside-package" : "unknown-package"}`}>
+              {snapshot?.packageKnown ? mod.inLastPackage ? "No pacote" : "Fora do pacote" : "Sem sincronização"}
+            </span>
+          </label>
+        ))}
+      </div>
+
+      <p className="mods-footnote">Feche o jogo antes de atualizar ou remover mods. A remoção não altera os presets salvos no jogo.</p>
+
+      {pendingRemoval && (
+        <div className="modal-backdrop">
+          <section className="remove-mods-modal" role="dialog" aria-modal="true" aria-labelledby="remove-mods-title">
+            <button className="modal-close" type="button" onClick={() => setPendingRemoval(null)} aria-label="Fechar" disabled={busy || appUpdating}><CloseIcon /></button>
+            <span className="mods-eyebrow">ALTERAÇÃO LOCAL</span>
+            <h2 id="remove-mods-title">Remover mods selecionados?</h2>
+            <p>{pendingRemoval.length} pastas serão apagadas de <strong>Zomboid\mods</strong>. Os presets do jogo não serão alterados.</p>
+            <ul className="removal-list">
+              {pendingRemoval.slice(0, 12).map((mod) => <li key={mod.folderName}>{mod.name}</li>)}
+              {pendingRemoval.length > 12 && <li>e mais {pendingRemoval.length - 12} mods</li>}
+            </ul>
+            <div className="modal-actions">
+              <button className="folder-button" type="button" onClick={() => setPendingRemoval(null)} disabled={busy || appUpdating}>Voltar</button>
+              <button className="remove-confirm-button" type="button" onClick={() => void confirmRemoval()} disabled={busy || appUpdating}>
+                Remover {pendingRemoval.length} {pendingRemoval.length === 1 ? "mod" : "mods"}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function InstalledModThumbnail({ mod, previewMode }: { mod: InstalledMod; previewMode: boolean }) {
+  const [thumbnail, setThumbnail] = useState<string | null>(null);
+  const [visible, setVisible] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    if (!mod.hasThumbnail || previewMode || !ref.current) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) {
+        setVisible(true);
+        observer.disconnect();
+      }
+    });
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [mod.hasThumbnail, previewMode]);
+
+  useEffect(() => {
+    if (!visible || !mod.hasThumbnail || previewMode) return;
+    let disposed = false;
+    invoke<string | null>("get_installed_mod_thumbnail", { folderName: mod.folderName })
+      .then((value) => { if (!disposed) setThumbnail(value); })
+      .catch(() => undefined);
+    return () => { disposed = true; };
+  }, [mod.folderName, mod.hasThumbnail, previewMode, visible]);
+
+  return (
+    <span className="installed-mod-thumbnail" ref={ref} aria-hidden="true">
+      {thumbnail ? <img src={thumbnail} alt="" loading="lazy" /> : <FolderIcon />}
+    </span>
+  );
+}
+
+function FolderIcon() {
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5h6l2 2h9v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" /><path d="M3.5 9h17" /></svg>;
+}
+
+function RefreshIcon() {
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5" /><path d="M6.1 9a6.5 6.5 0 0 1 10.7-2L20 12M4 12l3.2 5a6.5 6.5 0 0 0 10.7-2" /></svg>;
+}
+
+function DownloadIcon() {
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 17v3h14v-3" /></svg>;
+}
+
+function SearchIcon() {
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3" /><path d="m16 16 4.5 4.5" /></svg>;
+}
+
+function CloseIcon() {
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>;
+}
+
+function TrashIcon() {
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m3 0-.8 13H6.8L6 7m4 4v5m4-5v5" /></svg>;
+}
+
+function cancellingLabel(operation: Operation, progress: InstallProgress | null, cancelling: boolean) {
+  if (operation === "game") return "Finalizando...";
+  if (progress?.stage === "installing") return "Finalizando...";
+  if (cancelling) return "Cancelando...";
+  return "Cancelar";
+}
+
+function packageVersionDisplay(status: ModPackageUpdateStatus, checking: boolean) {
+  if (checking) {
+    return {
+      tone: "checking",
+      mark: "",
+      title: "Verificando versão do pacote",
+      description: "Consultando o ZIP no Google Drive.",
+    };
+  }
+
+  switch (status.state) {
+    case "upToDate":
+      return {
+        tone: "current",
+        mark: "✓",
+        title: "Pacote atualizado",
+        description: "A cópia instalada corresponde à versão do Drive.",
+      };
+    case "updateAvailable":
+      return {
+        tone: "outdated",
+        mark: "↑",
+        title: "Atualização disponível",
+        description: "O pacote no Drive mudou desde a última instalação.",
+      };
+    case "unavailable":
+      return {
+        tone: "unavailable",
+        mark: "!",
+        title: "Não foi possível verificar agora",
+        description: "Confira sua conexão ou tente novamente.",
+      };
+    default:
+      return {
+        tone: "unknown",
+        mark: "i",
+        title: "Versão não registrada",
+        description: "Atualize o pacote uma vez para ativar este aviso.",
+      };
+  }
 }
 
 export default App;
