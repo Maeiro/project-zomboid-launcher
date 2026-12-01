@@ -67,6 +67,8 @@ struct Settings {
     append_package_mods: Option<bool>,
     #[serde(default)]
     close_launcher_on_game_start: Option<bool>,
+    #[serde(default)]
+    font_size: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -105,6 +107,7 @@ struct LauncherSettingsSnapshot {
     auto_activate_package_mods: bool,
     append_package_mods: bool,
     close_launcher_on_game_start: bool,
+    font_size: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -364,6 +367,12 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
         auto_activate_package_mods: settings.auto_activate_package_mods.unwrap_or(true),
         append_package_mods: settings.append_package_mods.unwrap_or(false),
         close_launcher_on_game_start: settings.close_launcher_on_game_start.unwrap_or(false),
+        font_size: settings
+            .font_size
+            .as_deref()
+            .filter(|size| matches!(*size, "compact" | "standard" | "large"))
+            .unwrap_or("standard")
+            .to_string(),
     })
 }
 
@@ -402,6 +411,21 @@ fn set_close_launcher_on_game_start(
 ) -> Result<LauncherSettingsSnapshot, String> {
     let mut settings = read_settings(&app)?;
     settings.close_launcher_on_game_start = Some(enabled);
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
+}
+
+#[tauri::command]
+fn set_launcher_font_size(
+    app: AppHandle,
+    font_size: String,
+) -> Result<LauncherSettingsSnapshot, String> {
+    if !matches!(font_size.as_str(), "compact" | "standard" | "large") {
+        return Err("Escolha um tamanho de fonte válido.".into());
+    }
+
+    let mut settings = read_settings(&app)?;
+    settings.font_size = Some(font_size);
     write_settings(&app, &settings)?;
     get_launcher_settings(app)
 }
@@ -1812,7 +1836,27 @@ async fn install_game_inner(app: AppHandle, cancelled: Arc<AtomicBool>) -> Resul
 
     let _ = fs::remove_file(archive_path);
     emit_progress(&app, "complete", total_uncompressed, total_uncompressed);
+    notify_game_install_complete(&app);
     Ok(())
+}
+
+fn notify_game_install_complete(app: &AppHandle) {
+    use tauri_plugin_notification::NotificationExt;
+
+    let is_portuguese = read_settings(app)
+        .ok()
+        .and_then(|settings| settings.language)
+        .is_some_and(|language| language == "pt-BR");
+    let (title, body) = if is_portuguese {
+        (
+            "Instalação concluída",
+            "O Project Zomboid está pronto para jogar.",
+        )
+    } else {
+        ("Installation complete", "Project Zomboid is ready to play.")
+    };
+
+    let _ = app.notification().builder().title(title).body(body).show();
 }
 
 async fn install_mods_inner(
@@ -3060,6 +3104,7 @@ fn emit_progress(app: &AppHandle, stage: &str, completed: u64, total: u64) {
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -3083,6 +3128,7 @@ pub fn run() {
             set_launcher_language,
             set_mod_activation_options,
             set_close_launcher_on_game_start,
+            set_launcher_font_size,
             close_launcher,
             set_mods_dir,
             set_launch_script,

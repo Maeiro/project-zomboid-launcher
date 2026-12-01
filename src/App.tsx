@@ -23,8 +23,11 @@ type GameProcess = {
   name: string;
 };
 
+type FontSize = "compact" | "standard" | "large";
+
 type LauncherSettings = {
   language: Language;
+  fontSize: FontSize;
   modsDir: string;
   customModsDir: boolean;
   launchScript: string;
@@ -135,6 +138,13 @@ function pathFolderName(path: string) {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? "";
 }
 
+function displayPath(path: string) {
+  const uncPrefix = "\\\\?\\UNC\\";
+  const extendedPrefix = "\\\\?\\";
+  if (path.startsWith(uncPrefix)) return `\\\\${path.slice(uncPrefix.length)}`;
+  return path.startsWith(extendedPrefix) ? path.slice(extendedPrefix.length) : path;
+}
+
 function joinFolderPath(parent: string, folderName: string) {
   const trimmedParent = parent.replace(/[\\/]+$/, "");
   const separator = parent.includes("\\") ? "\\" : "/";
@@ -166,6 +176,7 @@ function App() {
     previewMode
       ? {
           language: "en",
+          fontSize: "standard",
           modsDir: "C:\\Users\\Usuario\\Zomboid\\mods",
           customModsDir: false,
           launchScript: "C:\\Users\\Usuario\\Games\\ProjectZomboid\\Start-PZ-NoSteam.cmd",
@@ -468,6 +479,21 @@ function App() {
       const settings = await invoke<LauncherSettings>("set_close_launcher_on_game_start", { enabled });
       setLauncherSettings(settings);
       setMessage("Preferência de fechamento do launcher salva.");
+      setMessageType("success");
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function saveFontSize(fontSize: FontSize) {
+    setSettingsBusy(true);
+    try {
+      const settings = await invoke<LauncherSettings>("set_launcher_font_size", { fontSize });
+      setLauncherSettings(settings);
+      setMessage("Tamanho da fonte atualizado.");
       setMessageType("success");
     } catch (error) {
       setMessage(String(error));
@@ -821,6 +847,7 @@ function App() {
   }
 
   const busy = operation !== null;
+  const displayedInstallDir = status?.installDir ? displayPath(status.installDir) : null;
   const appUpdating = appUpdateState === "checking" || appUpdateState === "installing" || appUpdateState === "restarting";
   const appUpdateLabel = appUpdateState === "checking"
     ? t("Verificando atualizações...")
@@ -929,7 +956,7 @@ function App() {
       || (appUpdateState === "available" && import.meta.env.DEV);
 
     return (
-      <main className="launcher startup-update-screen">
+      <main className="launcher startup-update-screen" data-font-size={launcherSettings?.fontSize ?? "standard"}>
         <section className="startup-update-panel page-view" aria-labelledby="startup-update-title">
           <div className="startup-update-brand">
             <img src={logoImage} alt="Project Zomboid" />
@@ -990,7 +1017,7 @@ function App() {
   }
 
   return (
-    <main className={"launcher " + (previewMode ? "preview-mode" : "")}>
+    <main className={"launcher " + (previewMode ? "preview-mode" : "")} data-font-size={launcherSettings?.fontSize ?? "standard"}>
       <header className="topbar">
         <div className="brand">
           <img className="brand-logo" src={logoImage} alt="Project Zomboid" />
@@ -1106,9 +1133,10 @@ function App() {
             language={language}
             gameRunning={gameIsRunning}
             onLanguageChange={saveLanguage}
+            onFontSizeChange={saveFontSize}
             onSaveModActivationOptions={saveModActivationOptions}
             onSaveCloseLauncherOnGameStart={saveCloseLauncherOnGameStart}
-            installDir={status?.installDir ?? null}
+            installDir={displayedInstallDir}
             installationInstalled={status?.installed ?? false}
             installationAction={installationAction}
             settings={launcherSettings}
@@ -1146,7 +1174,7 @@ function App() {
             </div>
             <div className="folder-copy">
               <span>{t("Pasta do jogo")}</span>
-              <strong title={status?.installDir}>{status?.installDir ?? t("Carregando...")}</strong>
+              <strong title={displayedInstallDir ?? undefined}>{displayedInstallDir ?? t("Carregando...")}</strong>
             </div>
             <button
               className="folder-button folder-open-button"
@@ -1362,6 +1390,7 @@ type SettingsPageProps = {
   language: Language;
   gameRunning: boolean;
   onLanguageChange: (language: Language) => void;
+  onFontSizeChange: (fontSize: FontSize) => Promise<void>;
   onSaveModActivationOptions: (autoActivatePackageMods: boolean, appendPackageMods: boolean) => Promise<void>;
   onSaveCloseLauncherOnGameStart: (enabled: boolean) => Promise<void>;
   installDir: string | null;
@@ -1389,6 +1418,7 @@ function SettingsPage({
   language,
   gameRunning,
   onLanguageChange,
+  onFontSizeChange,
   onSaveModActivationOptions,
   onSaveCloseLauncherOnGameStart,
   installDir,
@@ -1481,6 +1511,28 @@ function SettingsPage({
           >
             <option value="en">English</option>
             <option value="pt-BR">Português (Brasil)</option>
+          </select>
+        </label>
+      </div>
+
+      <div className="settings-source font-size-setting">
+        <div className="settings-source-heading">
+          <div>
+            <h2>{t("Tamanho da fonte")}</h2>
+            <p>{t("Ajuste o tamanho dos textos em toda a interface do launcher.")}</p>
+          </div>
+        </div>
+        <label className="settings-source-field">
+          <span>{t("Tamanho do texto")}</span>
+          <select
+            value={settings?.fontSize ?? "standard"}
+            onChange={(event) => void onFontSizeChange(event.target.value as FontSize)}
+            disabled={controlsDisabled}
+            aria-label={t("Tamanho da fonte")}
+          >
+            <option value="compact">{t("Compacto")}</option>
+            <option value="standard">{t("Padrão (+6%)")}</option>
+            <option value="large">{t("Maior (+14%)")}</option>
           </select>
         </label>
       </div>
