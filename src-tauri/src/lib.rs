@@ -33,6 +33,7 @@ const DRIVE_DOWNLOAD_URL: &str = "https://drive.usercontent.google.com/download?
 const MODS_DRIVE_FILE_ID: &str = "1KVsZY6cptJLHyqXIQ7H8JGavmionZknl";
 const MODS_DRIVE_DOWNLOAD_URL: &str = "https://drive.usercontent.google.com/download?id=1KVsZY6cptJLHyqXIQ7H8JGavmionZknl&export=download";
 const ZIP_PASSWORD: &[u8] = b"maeiro";
+#[cfg(test)]
 const EXPECTED_ARCHIVE_SIZE: u64 = 5_240_055_030;
 const ESTIMATED_GAME_SIZE: u64 = 10_000_000_000;
 const DISK_MARGIN: u64 = 512 * 1024 * 1024;
@@ -50,6 +51,14 @@ pub struct InstallControl {
 #[serde(rename_all = "camelCase")]
 struct Settings {
     install_dir: Option<String>,
+    #[serde(default)]
+    mods_dir: Option<String>,
+    #[serde(default)]
+    launch_script: Option<String>,
+    #[serde(default)]
+    game_archive_url: Option<String>,
+    #[serde(default)]
+    mods_archive_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -58,6 +67,19 @@ struct LauncherStatus {
     install_dir: String,
     installed: bool,
     busy: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LauncherSettingsSnapshot {
+    mods_dir: String,
+    custom_mods_dir: bool,
+    launch_script: String,
+    custom_launch_script: bool,
+    game_archive_url: String,
+    custom_game_archive_url: bool,
+    mods_archive_url: String,
+    custom_mods_archive_url: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -113,6 +135,11 @@ struct ModPackageUpdateStatus {
 struct RemoteModsRevision {
     fingerprint: String,
     modified_at: Option<SystemTime>,
+}
+
+struct GoogleDriveSource {
+    file_id: String,
+    download_url: Url,
 }
 
 #[derive(Serialize)]
@@ -171,6 +198,85 @@ fn get_mods_path(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, String> {
+    let settings = read_settings(&app)?;
+    let install_dir = selected_install_dir(&app)?;
+    let launch_script = settings.launch_script.clone().unwrap_or_else(|| {
+        install_dir
+            .join("Start-PZ-NoSteam.cmd")
+            .to_string_lossy()
+            .into_owned()
+    });
+
+    Ok(LauncherSettingsSnapshot {
+        mods_dir: user_mods_dir(&app)?.to_string_lossy().into_owned(),
+        custom_mods_dir: settings.mods_dir.is_some(),
+        launch_script,
+        custom_launch_script: settings.launch_script.is_some(),
+        game_archive_url: settings
+            .game_archive_url
+            .clone()
+            .unwrap_or_else(|| DRIVE_DOWNLOAD_URL.to_string()),
+        custom_game_archive_url: settings.game_archive_url.is_some(),
+        mods_archive_url: settings
+            .mods_archive_url
+            .clone()
+            .unwrap_or_else(|| MODS_DRIVE_DOWNLOAD_URL.to_string()),
+        custom_mods_archive_url: settings.mods_archive_url.is_some(),
+    })
+}
+
+#[tauri::command]
+fn set_mods_dir(
+    app: AppHandle,
+    mods_dir: Option<String>,
+) -> Result<LauncherSettingsSnapshot, String> {
+    let mut settings = read_settings(&app)?;
+    settings.mods_dir = mods_dir.map(|path| validate_mods_dir(&path)).transpose()?;
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
+}
+
+#[tauri::command]
+fn set_launch_script(
+    app: AppHandle,
+    launch_script: Option<String>,
+) -> Result<LauncherSettingsSnapshot, String> {
+    let mut settings = read_settings(&app)?;
+    settings.launch_script = launch_script
+        .map(|path| validate_launch_script(&path))
+        .transpose()?;
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
+}
+
+#[tauri::command]
+fn set_game_archive_url(
+    app: AppHandle,
+    game_archive_url: Option<String>,
+) -> Result<LauncherSettingsSnapshot, String> {
+    let mut settings = read_settings(&app)?;
+    settings.game_archive_url = game_archive_url
+        .map(|url| validate_google_drive_url(&url))
+        .transpose()?;
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
+}
+
+#[tauri::command]
+fn set_mods_archive_url(
+    app: AppHandle,
+    mods_archive_url: Option<String>,
+) -> Result<LauncherSettingsSnapshot, String> {
+    let mut settings = read_settings(&app)?;
+    settings.mods_archive_url = mods_archive_url
+        .map(|url| validate_google_drive_url(&url))
+        .transpose()?;
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
+}
+
+#[tauri::command]
 async fn get_installed_mods(app: AppHandle) -> Result<InstalledModsSnapshot, String> {
     tokio::task::spawn_blocking(move || installed_mods_snapshot(&app))
         .await
@@ -185,7 +291,7 @@ async fn check_mods_package_update(app: AppHandle) -> Result<ModPackageUpdateSta
         });
     };
 
-    let latest_revision = fetch_remote_mods_revision().await?;
+    let latest_revision = fetch_remote_mods_revision(&app).await?;
     let state = if let Some(installed_revision) = manifest.source_revision {
         if installed_revision == latest_revision.fingerprint {
             "upToDate"
@@ -296,16 +402,28 @@ fn launch_game(app: AppHandle) -> Result<(), String> {
         return Err("A instalação do jogo não foi encontrada. Instale o jogo novamente.".into());
     }
 
+    let launch_script = selected_launch_script(&app)?;
+    if !launch_script.is_file() {
+        return Err(
+            "O script de inicialização escolhido não foi encontrado. Confira as configurações."
+                .into(),
+        );
+    }
+    let working_dir = launch_script
+        .parent()
+        .ok_or_else(|| "Não foi possível acessar a pasta do script escolhido.".to_string())?;
+
     let mut command = Command::new("cmd.exe");
     command
-        .args(["/D", "/C", "Start-PZ-NoSteam.cmd"])
-        .current_dir(&install_dir);
+        .args(["/D", "/C"])
+        .arg(format!("\"{}\"", launch_script.display()))
+        .current_dir(working_dir);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
 
-    command.spawn().map_err(|_| {
-        "Não foi possível iniciar o jogo pelo script Start-PZ-NoSteam.cmd.".to_string()
-    })?;
+    command
+        .spawn()
+        .map_err(|_| "Não foi possível iniciar o jogo pelo script configurado.".to_string())?;
     Ok(())
 }
 
@@ -332,11 +450,145 @@ fn selected_install_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn user_mods_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let settings = read_settings(app)?;
+    if let Some(path) = settings.mods_dir {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() || path.file_name().is_none() {
+            return Err("A pasta de mods configurada não é válida.".into());
+        }
+        return Ok(path);
+    }
+
     let home = app
         .path()
         .home_dir()
         .map_err(|_| "Não foi possível encontrar o perfil do usuário.".to_string())?;
     Ok(home.join("Zomboid").join("mods"))
+}
+
+fn selected_launch_script(app: &AppHandle) -> Result<PathBuf, String> {
+    let settings = read_settings(app)?;
+    if let Some(path) = settings.launch_script {
+        return Ok(PathBuf::from(path));
+    }
+
+    Ok(selected_install_dir(app)?.join("Start-PZ-NoSteam.cmd"))
+}
+
+fn validate_mods_dir(path: &str) -> Result<String, String> {
+    let path = PathBuf::from(path);
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err("Escolha uma pasta de mods válida.".into());
+    }
+
+    let metadata = fs::symlink_metadata(&path).map_err(|_| {
+        "A pasta de mods escolhida não existe ou não pode ser acessada.".to_string()
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("Escolha uma pasta de mods válida.".into());
+    }
+
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn validate_launch_script(path: &str) -> Result<String, String> {
+    let path = PathBuf::from(path);
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !path.is_absolute() || !matches!(extension.as_str(), "cmd" | "bat") {
+        return Err("Escolha um arquivo .cmd ou .bat válido.".into());
+    }
+
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|_| "O script escolhido não existe ou não pode ser acessado.".to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("Escolha um arquivo .cmd ou .bat válido.".into());
+    }
+
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn validate_google_drive_url(value: &str) -> Result<String, String> {
+    google_drive_file_id(value)?;
+    Ok(value.trim().to_string())
+}
+
+fn google_drive_file_id(value: &str) -> Result<String, String> {
+    let url = Url::parse(value.trim())
+        .map_err(|_| "Informe um link válido de compartilhamento do Google Drive.".to_string())?;
+    if url.scheme() != "https"
+        || !matches!(
+            url.host_str(),
+            Some("drive.google.com" | "drive.usercontent.google.com")
+        )
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return Err("Use um link HTTPS de arquivo do Google Drive.".into());
+    }
+
+    let query_id = url
+        .query_pairs()
+        .find(|(key, _)| key == "id")
+        .map(|(_, value)| value.into_owned());
+    let path_id = url.path_segments().and_then(|segments| {
+        let segments = segments.collect::<Vec<_>>();
+        segments
+            .windows(2)
+            .find(|pair| pair[0] == "d")
+            .map(|pair| pair[1].to_string())
+    });
+    let file_id = query_id.or(path_id).ok_or_else(|| {
+        "O link do Google Drive não contém o identificador do arquivo.".to_string()
+    })?;
+
+    if !(10..=128).contains(&file_id.len())
+        || !file_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err("O identificador do arquivo no link do Google Drive é inválido.".into());
+    }
+
+    Ok(file_id)
+}
+
+fn game_archive_source(app: &AppHandle) -> Result<GoogleDriveSource, String> {
+    let settings = read_settings(app)?;
+    google_drive_source(
+        settings
+            .game_archive_url
+            .as_deref()
+            .unwrap_or(DRIVE_DOWNLOAD_URL),
+    )
+}
+
+fn mods_archive_source(app: &AppHandle) -> Result<GoogleDriveSource, String> {
+    let settings = read_settings(app)?;
+    google_drive_source(
+        settings
+            .mods_archive_url
+            .as_deref()
+            .unwrap_or(MODS_DRIVE_DOWNLOAD_URL),
+    )
+}
+
+fn google_drive_source(value: &str) -> Result<GoogleDriveSource, String> {
+    let file_id = google_drive_file_id(value)?;
+    let mut download_url = Url::parse("https://drive.usercontent.google.com/download")
+        .map_err(|_| "Não foi possível preparar o link do Google Drive.".to_string())?;
+    download_url
+        .query_pairs_mut()
+        .append_pair("id", &file_id)
+        .append_pair("export", "download");
+    Ok(GoogleDriveSource {
+        file_id,
+        download_url,
+    })
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -365,8 +617,21 @@ fn write_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     let path = settings_path(app)?;
     let bytes = serde_json::to_vec_pretty(settings)
         .map_err(|_| "Não foi possível salvar as configurações do launcher.".to_string())?;
-    fs::write(path, bytes)
-        .map_err(|_| "Não foi possível salvar as configurações do launcher.".to_string())
+    let temporary_path = path.with_file_name(format!(
+        ".launcher-settings-{}-{}.tmp",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::write(&temporary_path, bytes)
+        .map_err(|_| "Não foi possível salvar as configurações do launcher.".to_string())?;
+    if fs::rename(&temporary_path, &path).is_err() {
+        let _ = fs::remove_file(temporary_path);
+        return Err("Não foi possível salvar as configurações do launcher.".into());
+    }
+    Ok(())
 }
 
 fn package_manifest_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -751,16 +1016,25 @@ async fn install_game_inner(app: AppHandle, cancelled: Arc<AtomicBool>) -> Resul
         .map_err(|_| "Não foi possível criar a pasta escolhida.".to_string())?;
 
     cleanup_abandoned_staging(parent);
-    let archive_path = parent.join(".projectzomboid-launcher-download.zip.part");
+    let source = game_archive_source(&app)?;
+    let archive_path = if source.file_id == DRIVE_FILE_ID {
+        parent.join(".projectzomboid-launcher-download.zip.part")
+    } else {
+        parent.join(format!(
+            ".projectzomboid-launcher-download-{}.zip.part",
+            source.file_id
+        ))
+    };
+    let archive_size = google_drive_file_size(&source).await?;
     let mut existing_archive_size = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
-    if existing_archive_size > EXPECTED_ARCHIVE_SIZE {
+    if existing_archive_size > archive_size {
         let _ = fs::remove_file(&archive_path);
         existing_archive_size = 0;
     }
 
     let free_space = available_space(parent)
         .map_err(|_| "Não foi possível verificar o espaço livre no disco.".to_string())?;
-    let required_space = EXPECTED_ARCHIVE_SIZE
+    let required_space = archive_size
         .saturating_sub(existing_archive_size)
         .saturating_add(ESTIMATED_GAME_SIZE)
         .saturating_add(DISK_MARGIN);
@@ -771,7 +1045,7 @@ async fn install_game_inner(app: AppHandle, cancelled: Arc<AtomicBool>) -> Resul
         ));
     }
 
-    download_archive(&app, &archive_path, &cancelled).await?;
+    download_archive(&app, &source, archive_size, &archive_path, &cancelled).await?;
 
     if cancelled.load(Ordering::Acquire) {
         return Err("Instalação cancelada.".into());
@@ -854,6 +1128,7 @@ async fn install_mods_inner(
     app: AppHandle,
     cancelled: Arc<AtomicBool>,
 ) -> Result<InstallModsResult, String> {
+    let source = mods_archive_source(&app)?;
     let mods_dir = user_mods_dir(&app)?;
     let profile_dir = mods_dir
         .parent()
@@ -867,6 +1142,7 @@ async fn install_mods_inner(
 
     let result = async {
         let source_revision = download_mods_archive(
+            &source,
             profile_dir,
             &archive_path,
             &cancelled,
@@ -958,6 +1234,7 @@ async fn install_mods_inner(
 }
 
 async fn download_mods_archive<F>(
+    source: &GoogleDriveSource,
     download_dir: &Path,
     archive_path: &Path,
     cancelled: &AtomicBool,
@@ -972,24 +1249,7 @@ where
         .build()
         .map_err(|_| "Não foi possível iniciar o download dos mods.".to_string())?;
 
-    let mut response = client
-        .get(MODS_DRIVE_DOWNLOAD_URL)
-        .send()
-        .await
-        .map_err(|_| "Não foi possível acessar o Google Drive.".to_string())?;
-
-    if is_html_response(&response) {
-        let html = response
-            .text()
-            .await
-            .map_err(|_| "O Google Drive não respondeu corretamente.".to_string())?;
-        let confirmed_url = parse_confirmation_url(&html, MODS_DRIVE_FILE_ID)?;
-        response = client
-            .get(confirmed_url)
-            .send()
-            .await
-            .map_err(|_| "Não foi possível iniciar o download dos mods.".to_string())?;
-    }
+    let response = google_drive_get(&client, source, None).await?;
 
     if !response.status().is_success() {
         return Err(
@@ -1018,7 +1278,7 @@ where
     } else {
         response.content_length().unwrap_or(0)
     };
-    let source_revision = package_revision(&response, total);
+    let source_revision = package_revision(&response, total, &source.file_id);
 
     if total > 0 {
         let free_space = available_space(download_dir)
@@ -1589,15 +1849,17 @@ fn cleanup_mod_staging(parent: &Path) {
 
 async fn download_archive(
     app: &AppHandle,
+    source: &GoogleDriveSource,
+    expected_size: u64,
     archive_path: &Path,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     let mut offset = fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
-    if offset > EXPECTED_ARCHIVE_SIZE {
+    if offset > expected_size {
         let _ = fs::remove_file(archive_path);
         offset = 0;
     }
-    if offset == EXPECTED_ARCHIVE_SIZE {
+    if offset == expected_size {
         return Ok(());
     }
 
@@ -1607,32 +1869,10 @@ async fn download_archive(
         .build()
         .map_err(|_| "Não foi possível iniciar o download.".to_string())?;
 
-    let mut request = client.get(DRIVE_DOWNLOAD_URL);
-    if offset > 0 {
-        request = request.header(RANGE, format!("bytes={offset}-"));
-    }
-    let mut response = request
-        .send()
-        .await
-        .map_err(|_| "Não foi possível acessar o Google Drive.".to_string())?;
+    let range = (offset > 0).then(|| format!("bytes={offset}-"));
+    let response = google_drive_get(&client, source, range.as_deref()).await?;
 
-    if is_html_response(&response) {
-        let html = response
-            .text()
-            .await
-            .map_err(|_| "O Google Drive não respondeu corretamente.".to_string())?;
-        let confirmed_url = parse_confirmation_url(&html, DRIVE_FILE_ID)?;
-        let mut confirmed_request = client.get(confirmed_url);
-        if offset > 0 {
-            confirmed_request = confirmed_request.header(RANGE, format!("bytes={offset}-"));
-        }
-        response = confirmed_request
-            .send()
-            .await
-            .map_err(|_| "Não foi possível iniciar o download do Google Drive.".to_string())?;
-    }
-
-    if response.status() == StatusCode::RANGE_NOT_SATISFIABLE && offset == EXPECTED_ARCHIVE_SIZE {
+    if response.status() == StatusCode::RANGE_NOT_SATISFIABLE && offset == expected_size {
         return Ok(());
     }
     if !response.status().is_success() {
@@ -1656,7 +1896,7 @@ async fn download_archive(
             .ok_or_else(|| "O Google Drive enviou um download inválido.".to_string())?;
         let (start, total) = parse_content_range(content_range)
             .ok_or_else(|| "O Google Drive enviou um download inválido.".to_string())?;
-        if start != offset || total != EXPECTED_ARCHIVE_SIZE {
+        if start != offset || total != expected_size {
             return Err("O arquivo no Google Drive mudou ou o download está incompleto.".into());
         }
     } else if response.status() == StatusCode::OK {
@@ -1664,7 +1904,7 @@ async fn download_archive(
         offset = 0;
         if response
             .content_length()
-            .is_some_and(|length| length != EXPECTED_ARCHIVE_SIZE)
+            .is_some_and(|length| length != expected_size)
         {
             return Err("O arquivo no Google Drive mudou desde a última verificação.".into());
         }
@@ -1692,6 +1932,7 @@ async fn download_archive(
         .map_err(|_| "Não foi possível gravar o ZIP no disco escolhido.".to_string())?;
 
     let mut completed = offset;
+    emit_progress(app, "downloading", completed, expected_size);
     let mut last_update = Instant::now();
     let mut stream = response.bytes_stream();
     loop {
@@ -1720,7 +1961,7 @@ async fn download_archive(
             .map_err(|_| "Não foi possível gravar o ZIP no disco escolhido.".to_string())?;
         completed = completed.saturating_add(chunk.len() as u64);
         if last_update.elapsed() >= Duration::from_millis(180) {
-            emit_progress(app, "downloading", completed, EXPECTED_ARCHIVE_SIZE);
+            emit_progress(app, "downloading", completed, expected_size);
             last_update = Instant::now();
         }
     }
@@ -1731,20 +1972,16 @@ async fn download_archive(
     let actual_size = fs::metadata(archive_path)
         .map_err(|_| "Não foi possível verificar o ZIP baixado.".to_string())?
         .len();
-    if actual_size != EXPECTED_ARCHIVE_SIZE {
+    if actual_size != expected_size {
         return Err("O download ainda não terminou. Tente novamente para continuar.".into());
     }
 
-    emit_progress(
-        app,
-        "downloading",
-        EXPECTED_ARCHIVE_SIZE,
-        EXPECTED_ARCHIVE_SIZE,
-    );
+    emit_progress(app, "downloading", expected_size, expected_size);
     Ok(())
 }
 
-async fn fetch_remote_mods_revision() -> Result<RemoteModsRevision, String> {
+async fn fetch_remote_mods_revision(app: &AppHandle) -> Result<RemoteModsRevision, String> {
+    let source = mods_archive_source(app)?;
     let client = Client::builder()
         .user_agent("ProjectZomboidLauncher/1.0")
         .connect_timeout(Duration::from_secs(25))
@@ -1752,26 +1989,7 @@ async fn fetch_remote_mods_revision() -> Result<RemoteModsRevision, String> {
         .build()
         .map_err(|_| "Não foi possível iniciar a verificação do pacote.".to_string())?;
 
-    let mut response = client
-        .get(MODS_DRIVE_DOWNLOAD_URL)
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await
-        .map_err(|_| "Não foi possível verificar o pacote no Google Drive.".to_string())?;
-
-    if is_html_response(&response) {
-        let html = response
-            .text()
-            .await
-            .map_err(|_| "O Google Drive não respondeu corretamente.".to_string())?;
-        let confirmed_url = parse_confirmation_url(&html, MODS_DRIVE_FILE_ID)?;
-        response = client
-            .get(confirmed_url)
-            .header(RANGE, "bytes=0-0")
-            .send()
-            .await
-            .map_err(|_| "Não foi possível verificar o pacote no Google Drive.".to_string())?;
-    }
+    let response = google_drive_get(&client, &source, Some("bytes=0-0")).await?;
 
     if !response.status().is_success() || is_html_response(&response) {
         return Err("Não foi possível verificar a versão do pacote no Google Drive.".into());
@@ -1797,7 +2015,7 @@ async fn fetch_remote_mods_revision() -> Result<RemoteModsRevision, String> {
         return Err("O Google Drive não informou o tamanho do pacote.".into());
     }
 
-    let fingerprint = package_revision(&response, total)
+    let fingerprint = package_revision(&response, total, &source.file_id)
         .ok_or_else(|| "O Google Drive não informou a versão do pacote.".to_string())?;
     Ok(RemoteModsRevision {
         fingerprint,
@@ -1805,7 +2023,7 @@ async fn fetch_remote_mods_revision() -> Result<RemoteModsRevision, String> {
     })
 }
 
-fn package_revision(response: &Response, total: u64) -> Option<String> {
+fn package_revision(response: &Response, total: u64, file_id: &str) -> Option<String> {
     let etag = response
         .headers()
         .get(ETAG)
@@ -1817,10 +2035,15 @@ fn package_revision(response: &Response, total: u64) -> Option<String> {
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty());
 
-    match (etag, modified) {
+    let revision = match (etag, modified) {
         (Some(etag), _) => Some(format!("etag:{etag};size:{total}")),
         (None, Some(modified)) => Some(format!("modified:{modified};size:{total}")),
         (None, None) => None,
+    }?;
+    if file_id == MODS_DRIVE_FILE_ID {
+        Some(revision)
+    } else {
+        Some(format!("source:{file_id};{revision}"))
     }
 }
 
@@ -1842,6 +2065,73 @@ fn is_html_response(response: &Response) -> bool {
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("text/html"))
+}
+
+async fn google_drive_get(
+    client: &Client,
+    source: &GoogleDriveSource,
+    range: Option<&str>,
+) -> Result<Response, String> {
+    let mut request = client.get(source.download_url.clone());
+    if let Some(range) = range {
+        request = request.header(RANGE, range);
+    }
+    let mut response = request
+        .send()
+        .await
+        .map_err(|_| "Não foi possível acessar o Google Drive.".to_string())?;
+
+    if is_html_response(&response) {
+        let html = response
+            .text()
+            .await
+            .map_err(|_| "O Google Drive não respondeu corretamente.".to_string())?;
+        let confirmed_url = parse_confirmation_url(&html, &source.file_id)?;
+        let mut confirmed_request = client.get(confirmed_url);
+        if let Some(range) = range {
+            confirmed_request = confirmed_request.header(RANGE, range);
+        }
+        response = confirmed_request
+            .send()
+            .await
+            .map_err(|_| "Não foi possível iniciar o download do Google Drive.".to_string())?;
+    }
+
+    Ok(response)
+}
+
+async fn google_drive_file_size(source: &GoogleDriveSource) -> Result<u64, String> {
+    let client = Client::builder()
+        .user_agent("ProjectZomboidLauncher/1.0")
+        .connect_timeout(Duration::from_secs(25))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| "Não foi possível verificar o tamanho do arquivo.".to_string())?;
+    let response = google_drive_get(&client, source, Some("bytes=0-0")).await?;
+    if !response.status().is_success() || is_html_response(&response) {
+        return Err("Não foi possível verificar o arquivo no Google Drive.".into());
+    }
+
+    let size = if response.status() == StatusCode::PARTIAL_CONTENT {
+        let content_range = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| "O Google Drive enviou um tamanho de arquivo inválido.".to_string())?;
+        let (start, total) = parse_content_range(content_range)
+            .ok_or_else(|| "O Google Drive enviou um tamanho de arquivo inválido.".to_string())?;
+        if start != 0 {
+            return Err("O Google Drive enviou uma resposta incompleta.".into());
+        }
+        total
+    } else {
+        response.content_length().unwrap_or(0)
+    };
+
+    if size == 0 {
+        return Err("O Google Drive não informou o tamanho do arquivo.".into());
+    }
+    Ok(size)
 }
 
 fn parse_confirmation_url(html: &str, expected_file_id: &str) -> Result<Url, String> {
@@ -2078,6 +2368,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_status,
             get_mods_path,
+            get_launcher_settings,
+            set_mods_dir,
+            set_launch_script,
+            set_game_archive_url,
+            set_mods_archive_url,
             get_installed_mods,
             check_mods_package_update,
             get_installed_mod_thumbnail,

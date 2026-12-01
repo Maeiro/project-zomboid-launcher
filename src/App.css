@@ -441,6 +441,56 @@ button:focus-visible {
   padding: 16px 0;
 }
 
+.settings-content {
+  display: flex;
+  justify-content: center;
+}
+
+.settings-panel {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  width: min(760px, 100%);
+  max-height: 100%;
+  flex-direction: column;
+  gap: 12px;
+  overflow: auto;
+  padding: 24px;
+  border: 1px solid var(--line);
+  background: rgba(20, 25, 25, 0.97);
+  scrollbar-color: #49534e #171c1a;
+  scrollbar-width: thin;
+}
+
+.settings-heading h1 { margin: 5px 0 4px; font-size: 22px; font-weight: 600; letter-spacing: -0.03em; }
+.settings-heading p { margin: 0; color: #aab2ac; font-size: 11px; line-height: 1.5; }
+.settings-row { display: flex; min-width: 0; align-items: center; gap: 13px; padding: 12px; border: 1px solid var(--line); background: #121717; }
+.settings-icon { display: grid; width: 32px; height: 32px; flex: 0 0 auto; place-items: center; color: #aab3a5; }
+.settings-icon svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.5; }
+.settings-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 5px; }
+.settings-title-row { display: flex; min-width: 0; align-items: center; gap: 9px; }
+.settings-title-row h2 { margin: 0; color: #e5e8e2; font-size: 12px; font-weight: 600; }
+.settings-badge { padding: 3px 6px; border: 1px solid #38423d; color: #a9b8ac; font-size: 8px; white-space: nowrap; }
+.settings-copy p { margin: 0; color: #929d96; font-size: 10px; line-height: 1.4; }
+.settings-copy strong { overflow: hidden; color: #d9ded8; font-size: 10px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.settings-actions { display: flex; flex: 0 0 auto; flex-direction: column; align-items: stretch; gap: 5px; }
+.settings-action { min-width: 105px; white-space: nowrap; }
+.settings-reset { min-height: 23px; padding: 0 4px; border: 0; background: transparent; color: #9eaaa1; cursor: pointer; font-size: 9px; }
+.settings-reset:hover:not(:disabled) { color: #e4e8e1; }
+.settings-reset:disabled { cursor: default; opacity: 0.5; }
+.settings-note { margin: 0; padding: 8px 10px; border-left: 2px solid #778878; background: rgba(131, 167, 123, 0.06); color: #a9b5aa; font-size: 10px; line-height: 1.45; }
+.settings-source { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--line); background: #121717; }
+.settings-source-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.settings-source-heading h2 { margin: 0; color: #e5e8e2; font-size: 12px; font-weight: 600; }
+.settings-source-heading p { margin: 5px 0 0; color: #929d96; font-size: 10px; line-height: 1.4; }
+.settings-source-control { display: flex; align-items: flex-end; gap: 10px; }
+.settings-source-field { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 5px; color: #a6b0a9; font-size: 9px; }
+.settings-source-field input { width: 100%; min-width: 0; min-height: 34px; padding: 0 9px; border: 1px solid #39433e; background: #0f1412; color: #e0e4de; font: inherit; font-size: 10px; }
+.settings-source-field input:focus { border-color: #788b7d; outline: 1px solid #788b7d; }
+.settings-source-field input:disabled { opacity: 0.6; }
+.settings-source-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; }
+.settings-source-actions .folder-button { min-height: 34px; white-space: nowrap; }
+
 .mods-library {
   position: relative;
   z-index: 1;
@@ -682,6 +732,9 @@ button:focus-visible {
   }
 
   .mods-library { padding: 14px; }
+  .settings-panel { padding: 18px; }
+  .settings-row { gap: 9px; padding: 10px; }
+  .settings-action { min-width: 94px; padding-right: 8px; padding-left: 8px; }
   .mods-package-row p { max-width: 320px; }
   .mods-controls { gap: 8px; }
   .mods-controls > select { min-width: 145px; }
@@ -701,6 +754,14 @@ button:focus-visible {
   .content::after {
     background: rgba(16, 20, 20, 0.58);
   }
+
+  .settings-content { align-items: flex-start; overflow-y: auto; }
+  .settings-panel { max-height: none; }
+  .settings-row { align-items: flex-start; flex-wrap: wrap; }
+  .settings-copy { flex-basis: calc(100% - 54px); }
+  .settings-actions { flex-direction: row; margin-left: 45px; }
+  .settings-source-control { align-items: stretch; flex-direction: column; }
+  .settings-source-actions { justify-content: flex-end; }
 
   .mods-package-row { align-items: stretch; flex-direction: column; }
   .mods-package-row p { max-width: none; }

@@ -13,6 +13,17 @@ type LauncherStatus = {
   busy: boolean;
 };
 
+type LauncherSettings = {
+  modsDir: string;
+  customModsDir: boolean;
+  launchScript: string;
+  customLaunchScript: boolean;
+  gameArchiveUrl: string;
+  customGameArchiveUrl: boolean;
+  modsArchiveUrl: string;
+  customModsArchiveUrl: boolean;
+};
+
 type InstallProgress = {
   stage: "downloading" | "extracting" | "installing" | "removing" | "complete";
   completed: number;
@@ -51,8 +62,8 @@ type RemoveModsResult = {
   failed: { folderName: string; reason: string }[];
 };
 
-type Page = "game" | "mods";
-type Operation = Page | "remove" | null;
+type Page = "game" | "mods" | "settings";
+type Operation = "game" | "mods" | "remove" | null;
 type ModFilter = "all" | "package" | "outside";
 type AppUpdateState = "checking" | "current" | "available" | "installing" | "restarting" | "error";
 
@@ -120,6 +131,21 @@ function App() {
   const [modsPath, setModsPath] = useState<string | null>(
     previewMode ? "C:\\Users\\Usuario\\Zomboid\\mods" : null,
   );
+  const [launcherSettings, setLauncherSettings] = useState<LauncherSettings | null>(
+    previewMode
+      ? {
+          modsDir: "C:\\Users\\Usuario\\Zomboid\\mods",
+          customModsDir: false,
+          launchScript: "C:\\Users\\Usuario\\Games\\ProjectZomboid\\Start-PZ-NoSteam.cmd",
+          customLaunchScript: false,
+          gameArchiveUrl: "https://drive.google.com/file/d/preview-game-package/view",
+          customGameArchiveUrl: false,
+          modsArchiveUrl: "https://drive.google.com/file/d/preview-mods-package/view",
+          customModsArchiveUrl: false,
+        }
+      : null,
+  );
+  const [settingsBusy, setSettingsBusy] = useState(false);
   const [page, setPage] = useState<Page>(modsPreview ? "mods" : "game");
   const [modsLibrary, setModsLibrary] = useState<InstalledModsSnapshot | null>(
     modsPreview ? previewMods : null,
@@ -262,7 +288,12 @@ function App() {
       setMessage("Não foi possível carregar o estado do launcher.");
       setMessageType("error");
     });
-    invoke<string>("get_mods_path").then(setModsPath).catch(() => setModsPath(null));
+    invoke<LauncherSettings>("get_launcher_settings")
+      .then((settings) => {
+        setLauncherSettings(settings);
+        setModsPath(settings.modsDir);
+      })
+      .catch(() => setLauncherSettings(null));
     void checkPackageVersion();
     void checkAppUpdate();
 
@@ -273,6 +304,7 @@ function App() {
   }, [previewMode]);
 
   async function chooseFolder() {
+    setSettingsBusy(true);
     try {
       const selected = await open({
         directory: true,
@@ -284,10 +316,115 @@ function App() {
         installDir: selected,
       });
       setStatus(next);
+      const settings = await invoke<LauncherSettings>("get_launcher_settings");
+      setLauncherSettings(settings);
       setMessage("");
     } catch {
       setMessage("Não foi possível usar essa pasta. Escolha outra e tente novamente.");
       setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function chooseModsFolder() {
+    setSettingsBusy(true);
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "Escolha a pasta para instalar os mods",
+      });
+      if (!selected || Array.isArray(selected)) return;
+
+      const settings = await invoke<LauncherSettings>("set_mods_dir", { modsDir: selected });
+      setLauncherSettings(settings);
+      setModsPath(settings.modsDir);
+      await refreshInstalledMods();
+      setMessage("Pasta de mods alterada. Os arquivos da pasta anterior não foram movidos.");
+      setMessageType("success");
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function useDefaultModsFolder() {
+    setSettingsBusy(true);
+    try {
+      const settings = await invoke<LauncherSettings>("set_mods_dir", { modsDir: null });
+      setLauncherSettings(settings);
+      setModsPath(settings.modsDir);
+      await refreshInstalledMods();
+      setMessage("Pasta padrão do perfil restaurada. Os arquivos da pasta anterior não foram movidos.");
+      setMessageType("success");
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function chooseLaunchScript() {
+    setSettingsBusy(true);
+    try {
+      const selected = await open({
+        directory: false,
+        multiple: false,
+        title: "Escolha o script para iniciar o jogo",
+        filters: [{ name: "Scripts do Windows", extensions: ["cmd", "bat"] }],
+      });
+      if (!selected || Array.isArray(selected)) return;
+
+      const settings = await invoke<LauncherSettings>("set_launch_script", {
+        launchScript: selected,
+      });
+      setLauncherSettings(settings);
+      setMessage("Script de inicialização atualizado.");
+      setMessageType("success");
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function useDefaultLaunchScript() {
+    setSettingsBusy(true);
+    try {
+      const settings = await invoke<LauncherSettings>("set_launch_script", {
+        launchScript: null,
+      });
+      setLauncherSettings(settings);
+      setMessage("Script padrão restaurado: Start-PZ-NoSteam.cmd na pasta do jogo.");
+      setMessageType("success");
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function saveArchiveSource(kind: "game" | "mods", url: string | null) {
+    setSettingsBusy(true);
+    try {
+      const command = kind === "game" ? "set_game_archive_url" : "set_mods_archive_url";
+      const argument = kind === "game" ? "gameArchiveUrl" : "modsArchiveUrl";
+      const settings = await invoke<LauncherSettings>(command, { [argument]: url });
+      setLauncherSettings(settings);
+      setMessage(kind === "game" ? "Link do pacote do jogo salvo." : "Link do pacote de mods salvo.");
+      setMessageType("success");
+      if (kind === "mods") void checkPackageVersion();
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
     }
   }
 
@@ -327,7 +464,7 @@ function App() {
 
     setOperation("game");
     setCancelling(false);
-    setProgress({ stage: "downloading", completed: 0, total: 5_240_055_030 });
+    setProgress({ stage: "downloading", completed: 0, total: 0 });
     try {
       await invoke("install_game");
       await refreshStatus();
@@ -521,7 +658,7 @@ function App() {
                 setPage("game");
                 setMessage("");
               }}
-              disabled={busy || launching || appUpdating}
+              disabled={busy || launching || appUpdating || settingsBusy}
             >
               Jogo
             </button>
@@ -540,9 +677,22 @@ function App() {
                   });
                 }
               }}
-              disabled={busy || launching || appUpdating}
+              disabled={busy || launching || appUpdating || settingsBusy}
             >
               Mods
+            </button>
+            <button
+              className={"section-tab " + (page === "settings" ? "active" : "")}
+              type="button"
+              role="tab"
+              aria-selected={page === "settings"}
+              onClick={() => {
+                setPage("settings");
+                setMessage("");
+              }}
+              disabled={busy || launching || appUpdating || settingsBusy}
+            >
+              Configurações
             </button>
           </nav>
           <button
@@ -567,7 +717,7 @@ function App() {
         </div>
       </header>
 
-      <section className={"content " + (page === "mods" ? "mods-content" : "")}>
+      <section className={"content " + (page === "mods" ? "mods-content" : page === "settings" ? "settings-content" : "")}>
         <img className="scene-backdrop" src={heroImage} alt="" aria-hidden="true" />
         {page === "mods" ? (
           <ModsLibrary
@@ -597,6 +747,23 @@ function App() {
             onCancel={() => void cancel()}
             onRemove={removeMods}
           />
+        ) : page === "settings" ? (
+          <SettingsPage
+            installDir={status?.installDir ?? null}
+            settings={launcherSettings}
+            disabled={busy || launching || appUpdating || settingsBusy || previewMode}
+            message={message}
+            messageType={messageType}
+            onChooseGameFolder={chooseFolder}
+            onChooseModsFolder={chooseModsFolder}
+            onUseDefaultModsFolder={useDefaultModsFolder}
+            onChooseLaunchScript={chooseLaunchScript}
+            onUseDefaultLaunchScript={useDefaultLaunchScript}
+            onSaveGameArchiveUrl={(url) => saveArchiveSource("game", url)}
+            onResetGameArchiveUrl={() => saveArchiveSource("game", null)}
+            onSaveModsArchiveUrl={(url) => saveArchiveSource("mods", url)}
+            onResetModsArchiveUrl={() => saveArchiveSource("mods", null)}
+          />
         ) : (
         <section
           className="launch-panel"
@@ -623,7 +790,7 @@ function App() {
               className="folder-button"
               type="button"
               onClick={chooseFolder}
-              disabled={busy || launching || appUpdating || previewMode}
+              disabled={busy || launching || appUpdating || settingsBusy || previewMode}
               aria-label="Escolher pasta do jogo"
             >
               Alterar
@@ -735,7 +902,7 @@ function App() {
           </div>
 
           {!status?.installed && !busy && (
-            <p className="storage-note">5,2 GB para baixar · 16 GB livres</p>
+            <p className="storage-note">O espaço livre é verificado antes da instalação.</p>
           )}
         </section>
         )}
@@ -769,6 +936,214 @@ function App() {
         </div>
       )}
     </main>
+  );
+}
+
+type SettingsPageProps = {
+  installDir: string | null;
+  settings: LauncherSettings | null;
+  disabled: boolean;
+  message: string;
+  messageType: "error" | "success" | "warning";
+  onChooseGameFolder: () => void;
+  onChooseModsFolder: () => void;
+  onUseDefaultModsFolder: () => void;
+  onChooseLaunchScript: () => void;
+  onUseDefaultLaunchScript: () => void;
+  onSaveGameArchiveUrl: (url: string) => Promise<void>;
+  onResetGameArchiveUrl: () => Promise<void>;
+  onSaveModsArchiveUrl: (url: string) => Promise<void>;
+  onResetModsArchiveUrl: () => Promise<void>;
+};
+
+function SettingsPage({
+  installDir,
+  settings,
+  disabled,
+  message,
+  messageType,
+  onChooseGameFolder,
+  onChooseModsFolder,
+  onUseDefaultModsFolder,
+  onChooseLaunchScript,
+  onUseDefaultLaunchScript,
+  onSaveGameArchiveUrl,
+  onResetGameArchiveUrl,
+  onSaveModsArchiveUrl,
+  onResetModsArchiveUrl,
+}: SettingsPageProps) {
+  const controlsDisabled = disabled || !settings;
+  const [gameArchiveUrl, setGameArchiveUrl] = useState(settings?.gameArchiveUrl ?? "");
+  const [modsArchiveUrl, setModsArchiveUrl] = useState(settings?.modsArchiveUrl ?? "");
+
+  useEffect(() => {
+    setGameArchiveUrl(settings?.gameArchiveUrl ?? "");
+  }, [settings?.gameArchiveUrl]);
+
+  useEffect(() => {
+    setModsArchiveUrl(settings?.modsArchiveUrl ?? "");
+  }, [settings?.modsArchiveUrl]);
+
+  return (
+    <section className="settings-panel" aria-labelledby="settings-title">
+      <header className="settings-heading">
+        <span className="mods-eyebrow">PREFERÊNCIAS DO LAUNCHER</span>
+        <h1 id="settings-title">Configurações</h1>
+        <p>Escolha onde os arquivos ficam e como o jogo será iniciado.</p>
+      </header>
+
+      <div className="settings-row">
+        <span className="settings-icon" aria-hidden="true"><FolderIcon /></span>
+        <div className="settings-copy">
+          <div className="settings-title-row">
+            <h2>Arquivos do jogo</h2>
+            <span className="settings-badge">Instalação</span>
+          </div>
+          <p>O jogo, o download e os arquivos temporários usam a unidade desta pasta.</p>
+          <strong title={installDir ?? undefined}>{installDir ?? "Carregando pasta do jogo…"}</strong>
+        </div>
+        <button className="folder-button settings-action" type="button" onClick={onChooseGameFolder} disabled={controlsDisabled}>
+          Alterar pasta
+        </button>
+      </div>
+
+      <div className="settings-row">
+        <span className="settings-icon" aria-hidden="true"><FolderIcon /></span>
+        <div className="settings-copy">
+          <div className="settings-title-row">
+            <h2>Mods</h2>
+            <span className="settings-badge">{settings?.customModsDir ? "Pasta personalizada" : "Pasta do perfil"}</span>
+          </div>
+          <p>O pacote de mods e os arquivos temporários usam a unidade desta pasta.</p>
+          <strong title={settings?.modsDir}>{settings?.modsDir ?? "Carregando configurações…"}</strong>
+        </div>
+        <div className="settings-actions">
+          <button className="folder-button settings-action" type="button" onClick={onChooseModsFolder} disabled={controlsDisabled}>
+            Alterar pasta
+          </button>
+          {settings?.customModsDir && (
+            <button className="settings-reset" type="button" onClick={onUseDefaultModsFolder} disabled={controlsDisabled}>
+              Usar padrão
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="settings-row">
+        <span className="settings-icon" aria-hidden="true"><ScriptIcon /></span>
+        <div className="settings-copy">
+          <div className="settings-title-row">
+            <h2>Inicialização do jogo</h2>
+            <span className="settings-badge">{settings?.customLaunchScript ? "Script personalizado" : "Padrão do jogo"}</span>
+          </div>
+          <p>Selecione um script .cmd ou .bat. Ele será executado a partir da própria pasta.</p>
+          <strong title={settings?.launchScript}>{settings?.launchScript ?? "Carregando configurações…"}</strong>
+        </div>
+        <div className="settings-actions">
+          <button className="folder-button settings-action" type="button" onClick={onChooseLaunchScript} disabled={controlsDisabled}>
+            Escolher script
+          </button>
+          {settings?.customLaunchScript && (
+            <button className="settings-reset" type="button" onClick={onUseDefaultLaunchScript} disabled={controlsDisabled}>
+              Usar padrão
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="settings-source">
+        <div className="settings-source-heading">
+          <div>
+            <h2>Link do pacote do jogo</h2>
+            <p>Link compartilhável do Google Drive usado para baixar o ZIP do jogo.</p>
+          </div>
+          <span className="settings-badge">{settings?.customGameArchiveUrl ? "Personalizado" : "Padrão"}</span>
+        </div>
+        <form className="settings-source-control" onSubmit={(event) => {
+          event.preventDefault();
+          void onSaveGameArchiveUrl(gameArchiveUrl);
+        }}>
+          <label className="settings-source-field">
+            <span>Link do Google Drive</span>
+            <input
+              type="url"
+              required
+              value={gameArchiveUrl}
+              onChange={(event) => setGameArchiveUrl(event.target.value)}
+              disabled={controlsDisabled}
+              aria-label="Link do Google Drive para o pacote do jogo"
+              spellCheck={false}
+            />
+          </label>
+          <div className="settings-source-actions">
+            <button className="folder-button" type="submit" disabled={controlsDisabled || !gameArchiveUrl.trim()}>
+              Salvar link
+            </button>
+            {settings?.customGameArchiveUrl && (
+              <button className="settings-reset" type="button" onClick={() => void onResetGameArchiveUrl()} disabled={controlsDisabled}>
+                Restaurar padrão
+              </button>
+            )}
+          </div>
+        </form>
+      </div>
+
+      <div className="settings-source">
+        <div className="settings-source-heading">
+          <div>
+            <h2>Link do pacote de mods</h2>
+            <p>Link compartilhável do Google Drive usado para baixar e verificar atualizações dos mods.</p>
+          </div>
+          <span className="settings-badge">{settings?.customModsArchiveUrl ? "Personalizado" : "Padrão"}</span>
+        </div>
+        <form className="settings-source-control" onSubmit={(event) => {
+          event.preventDefault();
+          void onSaveModsArchiveUrl(modsArchiveUrl);
+        }}>
+          <label className="settings-source-field">
+            <span>Link do Google Drive</span>
+            <input
+              type="url"
+              required
+              value={modsArchiveUrl}
+              onChange={(event) => setModsArchiveUrl(event.target.value)}
+              disabled={controlsDisabled}
+              aria-label="Link do Google Drive para o pacote de mods"
+              spellCheck={false}
+            />
+          </label>
+          <div className="settings-source-actions">
+            <button className="folder-button" type="submit" disabled={controlsDisabled || !modsArchiveUrl.trim()}>
+              Salvar link
+            </button>
+            {settings?.customModsArchiveUrl && (
+              <button className="settings-reset" type="button" onClick={() => void onResetModsArchiveUrl()} disabled={controlsDisabled}>
+                Restaurar padrão
+              </button>
+            )}
+          </div>
+        </form>
+      </div>
+
+      <p className="settings-note">Alterar uma pasta não move os arquivos que já estão no local anterior.</p>
+      <p className="settings-note">Os links precisam apontar para arquivos do Google Drive compartilhados com acesso para os usuários do launcher.</p>
+
+      {message && (
+        <div className={"message " + messageType} role={messageType === "error" ? "alert" : "status"}>
+          <span className="message-mark">{messageType === "success" ? "✓" : "!"}</span>
+          <span>{message}</span>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function ScriptIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M7 3.75h7l4 4v12.5H7a2 2 0 0 1-2-2V5.75a2 2 0 0 1 2-2Z" />
+      <path d="M14 3.75v4h4M8.5 12h7M8.5 15h7" />
+    </svg>
   );
 }
 
