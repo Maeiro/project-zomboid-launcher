@@ -201,6 +201,7 @@ function App() {
   const [showOutdatedModsPrompt, setShowOutdatedModsPrompt] = useState(false);
   const packageCheckPromiseRef = useRef<Promise<ModPackageUpdateStatus> | null>(null);
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateState>(previewMode ? "current" : "checking");
+  const [showStartupUpdateScreen, setShowStartupUpdateScreen] = useState(!previewMode);
   const [availableAppUpdate, setAvailableAppUpdate] = useState<TauriUpdate | null>(null);
   const [appUpdateError, setAppUpdateError] = useState("");
   const [appUpdateProgress, setAppUpdateProgress] = useState<number | null>(null);
@@ -381,6 +382,13 @@ function App() {
   useEffect(() => {
     closeLauncherOnGameStartRef.current = launcherSettings?.closeLauncherOnGameStart ?? false;
   }, [launcherSettings?.closeLauncherOnGameStart]);
+
+  useEffect(() => {
+    if (!showStartupUpdateScreen || appUpdateState !== "current") return;
+
+    const timeout = window.setTimeout(() => setShowStartupUpdateScreen(false), 900);
+    return () => window.clearTimeout(timeout);
+  }, [appUpdateState, showStartupUpdateScreen]);
 
   useEffect(() => {
     if (previewMode) return;
@@ -846,6 +854,30 @@ function App() {
           : appUpdateState === "restarting"
             ? t("Reiniciando launcher...")
         : t("Verificando atualizações do launcher no GitHub.");
+  const startupUpdateHeading = appUpdateState === "checking"
+    ? t("Verificando atualizações")
+    : appUpdateState === "current"
+      ? t("Seu launcher está atualizado")
+      : appUpdateState === "available"
+        ? t("Atualização encontrada")
+        : appUpdateState === "installing"
+          ? appUpdateProgress !== null && appUpdateProgress >= 100
+            ? t("Instalando atualização")
+            : t("Baixando atualização")
+          : appUpdateState === "restarting"
+            ? t("Reiniciando launcher")
+            : t("Falha ao atualizar o launcher");
+  const startupUpdateDescription = appUpdateState === "checking"
+    ? t("O launcher verifica atualizações automaticamente antes de abrir.")
+    : appUpdateState === "current"
+      ? t("A versão mais recente foi confirmada. Abrindo o launcher...")
+      : appUpdateState === "available"
+        ? appUpdateTitle
+        : appUpdateState === "installing"
+          ? t("Uma nova versão está sendo baixada e instalada automaticamente.")
+          : appUpdateState === "restarting"
+            ? t("A atualização foi instalada. O launcher está reiniciando.")
+            : t("Não foi possível concluir a atualização. Tente novamente ou continue sem atualizar.");
   const percent = progressPercent(progress);
   const progressTitle = t(progress?.stage === "installing"
     ? "Atualizando a pasta de mods"
@@ -888,6 +920,74 @@ function App() {
         : status?.installed
           ? "Jogar agora"
           : "Instalar jogo";
+
+  if (showStartupUpdateScreen) {
+    const updateInProgress = appUpdateState === "checking"
+      || appUpdateState === "installing"
+      || appUpdateState === "restarting";
+    const canContinue = appUpdateState === "error"
+      || (appUpdateState === "available" && import.meta.env.DEV);
+
+    return (
+      <main className="launcher startup-update-screen">
+        <section className="startup-update-panel page-view" aria-labelledby="startup-update-title">
+          <div className="startup-update-brand">
+            <img src={logoImage} alt="Project Zomboid" />
+            <span className="brand-divider" />
+            <span className="launcher-label">LAUNCHER</span>
+          </div>
+          <span className="mods-eyebrow">{t("ATUALIZAÇÃO DO LAUNCHER")}</span>
+          <h1 id="startup-update-title">{startupUpdateHeading}</h1>
+          <p className="startup-update-description">{startupUpdateDescription}</p>
+          {appUpdateState === "error" && appUpdateError && (
+            <p className="startup-update-error" role="alert">{t(appUpdateError)}</p>
+          )}
+          <div className={`startup-update-status ${appUpdateState}`} role="status" aria-live="polite" aria-busy={updateInProgress}>
+            {updateInProgress ? (
+              <span className="button-spinner startup-update-spinner" aria-hidden="true" />
+            ) : appUpdateState === "current" ? (
+              <span className="startup-update-check" aria-hidden="true">✓</span>
+            ) : appUpdateState === "error" ? (
+              <span className="startup-update-warning" aria-hidden="true">!</span>
+            ) : (
+              <DownloadIcon />
+            )}
+            <span>{appUpdateLabel}</span>
+          </div>
+          {appUpdateState === "installing" && (
+            <div
+              className={`progress-track startup-update-progress${appUpdateProgress === null ? " indeterminate" : ""}`}
+              role="progressbar"
+              aria-label={t("Progresso da atualização")}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={appUpdateProgress ?? undefined}
+            >
+              <span style={{ transform: appUpdateProgress === null ? undefined : `scaleX(${appUpdateProgress / 100})` }} />
+            </div>
+          )}
+          {canContinue && (
+            <div className="startup-update-actions">
+              {appUpdateState === "error" && (
+                <button className="folder-button" type="button" onClick={handleAppUpdateClick}>
+                  <RefreshIcon />
+                  {t("Tentar novamente")}
+                </button>
+              )}
+              <button
+                className="primary-button"
+                type="button"
+                onClick={() => setShowStartupUpdateScreen(false)}
+              >
+                <span>{t(appUpdateState === "error" ? "Continuar sem atualizar" : "Continuar para o launcher")}</span>
+                <span aria-hidden="true">→</span>
+              </button>
+            </div>
+          )}
+        </section>
+      </main>
+    );
+  }
 
   return (
     <main className={"launcher " + (previewMode ? "preview-mode" : "")}>
