@@ -1,28 +1,28 @@
 # Project Zomboid Launcher
 
-Launcher comunitário para Windows 10/11 x64. A interface usa React e Tauri; download, extração e abertura do jogo são feitos pelo backend Rust.
+A community launcher for Windows 10/11 x64. The interface uses React and Tauri; downloads, extraction, and starting the game are handled by the Rust backend.
 
-## Para quem vai jogar
+## For players
 
-1. Abra o instalador Project Zomboid Launcher.
-2. Mantenha a pasta sugerida ou escolha outra.
-3. Clique em Baixar e instalar e aguarde o download e a extração.
-4. Clique em Jogar agora.
+1. Open the Project Zomboid Launcher installer.
+2. Keep the suggested folder or choose a different one.
+3. Click **Download and install** and wait for the download and extraction to finish.
+4. Click **Play now**.
 
-O download tem aproximadamente 5,24 GB e a pasta instalada fica perto de 10 GB. Reserve cerca de 16 GB livres durante a instalação. O launcher instala o próprio aplicativo no perfil do usuário e não precisa de privilégios de administrador.
+The download is approximately 5.24 GB, and the installed game folder uses about 10 GB. Make sure around 16 GB of free space is available during installation. The launcher installs in the current user's profile and does not require administrator privileges.
 
-O arquivo baixado fica ao lado da pasta escolhida enquanto instala e é removido quando a instalação termina. Em caso de interrupção, o próximo download tenta continuar o arquivo parcial.
+The downloaded archive is kept next to the selected installation folder while installation is in progress and removed when installation finishes. If the download is interrupted, the next attempt tries to resume the partial file.
 
-## Para desenvolvimento
+## Development
 
-Requisitos: Node.js, Rust com toolchain MSVC e Microsoft C++ Build Tools.
+Requirements: Node.js, Rust with the MSVC toolchain, and Microsoft C++ Build Tools.
 
-Comandos: npm install, npm run tauri dev e npm run tauri build.
+Commands: `npm install`, `npm run tauri dev`, and `npm run tauri build`.
 
-O instalador NSIS é gerado em src-tauri/target/release/bundle/nsis. Ele é instalado para o usuário atual. O Tauri usa o WebView2 do Windows e verifica esse componente durante a instalação do launcher.
+The NSIS installer is generated in `src-tauri/target/release/bundle/nsis`. It installs for the current user. Tauri uses Windows WebView2 and checks for this component during launcher installation.
 
-O launcher não está assinado digitalmente. O SmartScreen pode exibir um aviso na primeira execução; confira se o instalador veio da fonte esperada.
+The launcher is not digitally signed with an Authenticode certificate. SmartScreen may show a warning on first launch; make sure the installer came from the expected source.
 
-## Publicar uma atualização
+## Publishing an update
 
-Atualize a versão em `src-tauri/tauri.conf.json`, envie uma tag `v<versão>` correspondente e o GitHub Actions compilará o instalador assinado, publicará a release e atualizará `latest.json`. A chave privada de assinatura fica no segredo `TAURI_SIGNING_PRIVATE_KEY` do repositório; a chave pública já está configurada no app.
+Update the version in `src-tauri/tauri.conf.json` and push the matching `v<version>` tag. GitHub Actions will build the signed updater artifacts, publish the release, and upload `latest.json`. The signing private key is stored in the repository's `TAURI_SIGNING_PRIVATE_KEY` secret; the public key is already configured in the app.
