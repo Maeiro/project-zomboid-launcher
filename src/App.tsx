@@ -63,6 +63,13 @@ type InstalledMod = ModInstallSummary & {
 type InstalledModsSnapshot = {
   mods: InstalledMod[];
   packageKnown: boolean;
+  presets: SavedModPreset[];
+  presetError: string | null;
+};
+
+type SavedModPreset = {
+  name: string;
+  modIds: string[];
 };
 
 type InstallModsResult = {
@@ -91,6 +98,11 @@ type GameProcessState = "checking" | "running" | "notRunning" | "unavailable";
 
 const previewMods: InstalledModsSnapshot = {
   packageKnown: true,
+  presets: [
+    { name: "Client Mods v1", modIds: ["FieldRepairs", "ZombieBuddy"] },
+    { name: "Vanilla Plus", modIds: ["ExtraDecor"] },
+  ],
+  presetError: null,
   mods: [
     {
       folderName: "FieldRepairs",
@@ -811,6 +823,21 @@ function App() {
     }
   }
 
+  async function activateModPreset(presetName: string) {
+    setMessage("");
+    try {
+      const activeModCount = await invoke<number>("activate_mod_preset", { presetName });
+      setMessage(translate(language, "Preset “{name}” ativado. {count} mods na lista ativa.", {
+        name: presetName,
+        count: activeModCount,
+      }));
+      setMessageType("success");
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    }
+  }
+
   function updateModsBeforeLaunch() {
     setModsPackagePrompt(null);
     setPage("mods");
@@ -1164,6 +1191,7 @@ function App() {
             }}
             onCheckPackageVersion={() => void checkPackageVersion()}
             onInstall={() => void installMods()}
+            onActivatePreset={activateModPreset}
             onCancel={() => void cancel()}
             onRemove={removeMods}
           />
@@ -1885,6 +1913,7 @@ type ModsLibraryProps = {
   onRefresh: () => void;
   onCheckPackageVersion: () => void;
   onInstall: () => void;
+  onActivatePreset: (presetName: string) => Promise<void>;
   onCancel: () => void;
   onRemove: (folderNames: string[]) => Promise<RemoveModsResult>;
 };
@@ -1910,16 +1939,21 @@ function ModsLibrary({
   onRefresh,
   onCheckPackageVersion,
   onInstall,
+  onActivatePreset,
   onCancel,
   onRemove,
 }: ModsLibraryProps) {
   const t = (source: string, values?: TranslationValues) => translate(language, source, values);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ModFilter>("all");
+  const [selectedPresetName, setSelectedPresetName] = useState("");
+  const [activatingPreset, setActivatingPreset] = useState(false);
   const [selectedFolders, setSelectedFolders] = useState<string[]>([]);
   const [pendingRemoval, setPendingRemoval] = useState<InstalledMod[] | null>(null);
   const visibleSelectionRef = useRef<HTMLInputElement>(null);
   const mods = snapshot?.mods ?? [];
+  const presets = snapshot?.presets ?? [];
+  const selectedPreset = presets.find((preset) => preset.name === selectedPresetName) ?? null;
   const filteredMods = useMemo(() => {
     const search = query.trim().toLocaleLowerCase();
     return mods.filter((mod) => {
@@ -1969,6 +2003,16 @@ function ModsLibrary({
     setSelectedFolders((current) => current.includes(folderName)
       ? current.filter((folder) => folder !== folderName)
       : [...current, folderName]);
+  }
+
+  async function activateSelectedPreset() {
+    if (!selectedPreset || activatingPreset) return;
+    setActivatingPreset(true);
+    try {
+      await onActivatePreset(selectedPreset.name);
+    } finally {
+      setActivatingPreset(false);
+    }
   }
 
   async function confirmRemoval() {
@@ -2021,6 +2065,42 @@ function ModsLibrary({
 
       <div className="mods-workspace">
         <div className="mods-main-column">
+          <div className="mods-preset-row">
+            <label className="mods-preset-control">
+              <span>{t("Preset do jogo")}</span>
+              <select
+                value={selectedPresetName}
+                onChange={(event) => setSelectedPresetName(event.target.value)}
+                disabled={!presets.length || loading || busy || appUpdating}
+                aria-label={t("Preset do jogo")}
+              >
+                <option value="">
+                  {presets.length
+                    ? t("Sem preset — lista ativa inalterada")
+                    : t(snapshot?.presetError ? "Não foi possível ler os presets do jogo." : "Nenhum preset encontrado")}
+                </option>
+                {presets.map((preset) => (
+                  <option key={preset.name} value={preset.name}>
+                    {preset.name} · {preset.modIds.length}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              className="folder-button preset-activate-button"
+              type="button"
+              onClick={() => void activateSelectedPreset()}
+              disabled={!selectedPreset || !modsPath || gameRunning || busy || appUpdating || previewMode || activatingPreset}
+              aria-busy={activatingPreset}
+            >
+              {activatingPreset ? <span className="button-spinner small" aria-hidden="true" /> : <span aria-hidden="true">✓</span>}
+              {t(activatingPreset ? "Ativando preset..." : "Ativar preset")}
+            </button>
+            <small className={`mods-preset-note${snapshot?.presetError ? " error" : ""}`}>
+              {t(snapshot?.presetError ?? "Ativar um preset substitui a lista ativa do jogo. Os presets salvos não serão alterados.")}
+            </small>
+          </div>
+
           <div className="mods-controls">
         <div className="mod-search">
           <SearchIcon />
@@ -2097,8 +2177,8 @@ function ModsLibrary({
 
       <p className="mods-footnote">
         {t(gameRunning
-          ? "O Project Zomboid está aberto. Feche-o ou encerre-o à força antes de atualizar ou remover mods."
-          : "Feche o jogo antes de atualizar ou remover mods. A remoção não altera os presets salvos no jogo.")}
+          ? "O Project Zomboid está aberto. Feche-o ou encerre-o à força antes de atualizar, remover mods ou ativar um preset."
+          : "Feche o jogo antes de atualizar, remover mods ou ativar um preset. Os presets salvos no jogo não serão alterados.")}
       </p>
         </div>
 

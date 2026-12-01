@@ -145,6 +145,15 @@ struct InstalledMod {
 struct InstalledModsSnapshot {
     mods: Vec<InstalledMod>,
     package_known: bool,
+    presets: Vec<SavedModPreset>,
+    preset_error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedModPreset {
+    name: String,
+    mod_ids: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -490,6 +499,13 @@ async fn get_installed_mods(app: AppHandle) -> Result<InstalledModsSnapshot, Str
     tokio::task::spawn_blocking(move || installed_mods_snapshot(&app))
         .await
         .map_err(|_| "Não foi possível carregar a lista de mods.".to_string())?
+}
+
+#[tauri::command]
+async fn activate_mod_preset(app: AppHandle, preset_name: String) -> Result<usize, String> {
+    tokio::task::spawn_blocking(move || activate_saved_mod_preset(&app, &preset_name))
+        .await
+        .map_err(|_| "Não foi possível ativar o preset do jogo.".to_string())?
 }
 
 #[tauri::command]
@@ -962,6 +978,18 @@ fn update_active_mods(
     package_mods: &[ModInstallSummary],
     append: bool,
 ) -> Result<usize, String> {
+    let mod_ids = package_mods
+        .iter()
+        .map(|mod_info| mod_info.id.clone())
+        .collect::<Vec<_>>();
+    update_active_mod_ids(mods_dir, &mod_ids, append)
+}
+
+fn update_active_mod_ids(
+    mods_dir: &Path,
+    mod_ids: &[String],
+    append: bool,
+) -> Result<usize, String> {
     let path = mods_dir.join("default.txt");
     let contents = if path.exists() {
         fs::read_to_string(&path)
@@ -969,7 +997,7 @@ fn update_active_mods(
     } else {
         "VERSION = 1,\n\nmods\n{\n}\n\nmaps\n{\n}\n".to_string()
     };
-    let updated = replace_active_mods(&contents, package_mods, append)?;
+    let updated = replace_active_mod_ids(&contents, mod_ids, append)?;
     let temporary_path = path.with_file_name(format!(
         ".pz-launcher-default-{}-{}.tmp",
         std::process::id(),
@@ -1008,9 +1036,9 @@ fn activate_package_mods(
     }
 }
 
-fn replace_active_mods(
+fn replace_active_mod_ids(
     contents: &str,
-    package_mods: &[ModInstallSummary],
+    mod_ids: &[String],
     append: bool,
 ) -> Result<(String, usize), String> {
     let lines = contents.split_inclusive('\n').collect::<Vec<_>>();
@@ -1045,8 +1073,8 @@ fn replace_active_mods(
             }
         }
     }
-    for package_mod in package_mods {
-        add_active_mod(&mut active_ids, &mut seen, &package_mod.id)?;
+    for id in mod_ids {
+        add_active_mod(&mut active_ids, &mut seen, id)?;
     }
 
     let newline = if contents.contains("\r\n") {
@@ -1094,7 +1122,7 @@ fn add_active_mod(
             .chars()
             .any(|character| character.is_control() || matches!(character, '{' | '}' | ',' | '='))
     {
-        return Err("Um mod do pacote tem um ID inválido para a lista ativa do jogo.".into());
+        return Err("Um ID de mod é inválido para a lista ativa do jogo.".into());
     }
     let id = id.trim();
     if seen.insert(id.to_string()) {
@@ -1224,11 +1252,73 @@ fn installed_mods_snapshot(app: &AppHandle) -> Result<InstalledModsSnapshot, Str
             has_thumbnail,
         })
         .collect();
+    let (presets, preset_error) = match read_saved_mod_presets(app) {
+        Ok(presets) => (presets, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
 
     Ok(InstalledModsSnapshot {
         mods,
         package_known: manifest.is_some(),
+        presets,
+        preset_error,
     })
+}
+
+fn saved_mod_presets_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let home = app
+        .path()
+        .home_dir()
+        .map_err(|_| "Não foi possível encontrar o perfil do usuário.".to_string())?;
+    Ok(home
+        .join("Zomboid")
+        .join("Lua")
+        .join("pz_modlist_settings.cfg"))
+}
+
+fn read_saved_mod_presets(app: &AppHandle) -> Result<Vec<SavedModPreset>, String> {
+    let path = saved_mod_presets_path(app)?;
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+
+    let bytes = fs::read(path).map_err(|_| "Não foi possível ler os presets do jogo.".to_string())?;
+    let contents = String::from_utf8_lossy(&bytes);
+    Ok(contents
+        .lines()
+        .filter_map(|line| {
+            let (name, raw_mods) = line.trim().split_once(':')?;
+            let name = name.trim();
+            if name.is_empty() || name.eq_ignore_ascii_case("!fav!") {
+                return None;
+            }
+            let mod_ids = raw_mods
+                .split(';')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect();
+            Some(SavedModPreset {
+                name: name.to_string(),
+                mod_ids,
+            })
+        })
+        .collect())
+}
+
+fn activate_saved_mod_preset(app: &AppHandle, preset_name: &str) -> Result<usize, String> {
+    let preset = read_saved_mod_presets(app)?
+        .into_iter()
+        .find(|preset| preset.name == preset_name)
+        .ok_or_else(|| "O preset escolhido não foi encontrado. Atualize a lista e tente novamente.".to_string())?;
+
+    if !running_game_processes(&selected_install_dir(app)?)?.is_empty() {
+        return Err("Feche o Project Zomboid antes de alterar a lista ativa de mods.".into());
+    }
+
+    let mods_dir = user_mods_dir(app)?;
+    ensure_directory(&mods_dir, "Não foi possível acessar a pasta de mods.")?;
+    update_active_mod_ids(&mods_dir, &preset.mod_ids, false)
 }
 
 fn scan_installed_mods(mods_dir: &Path) -> Result<Vec<(ModInstallSummary, bool)>, String> {
@@ -3210,6 +3300,7 @@ pub fn run() {
             set_game_archive_url,
             set_mods_archive_url,
             get_installed_mods,
+            activate_mod_preset,
             check_mods_package_update,
             get_installed_mod_thumbnail,
             remove_installed_mods,
