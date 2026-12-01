@@ -47,7 +47,7 @@ pub struct InstallControl {
     cancelled: Arc<AtomicBool>,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
     install_dir: Option<String>,
@@ -65,6 +65,8 @@ struct Settings {
     auto_activate_package_mods: Option<bool>,
     #[serde(default)]
     append_package_mods: Option<bool>,
+    #[serde(default)]
+    close_launcher_on_game_start: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -73,6 +75,12 @@ struct LauncherStatus {
     install_dir: String,
     installed: bool,
     busy: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveInstallationResult {
+    original_removed: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -96,6 +104,7 @@ struct LauncherSettingsSnapshot {
     custom_mods_archive_url: bool,
     auto_activate_package_mods: bool,
     append_package_mods: bool,
+    close_launcher_on_game_start: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -354,6 +363,7 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
         custom_mods_archive_url: settings.mods_archive_url.is_some(),
         auto_activate_package_mods: settings.auto_activate_package_mods.unwrap_or(true),
         append_package_mods: settings.append_package_mods.unwrap_or(false),
+        close_launcher_on_game_start: settings.close_launcher_on_game_start.unwrap_or(false),
     })
 }
 
@@ -383,6 +393,22 @@ fn set_mod_activation_options(
     settings.append_package_mods = Some(append_package_mods);
     write_settings(&app, &settings)?;
     get_launcher_settings(app)
+}
+
+#[tauri::command]
+fn set_close_launcher_on_game_start(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<LauncherSettingsSnapshot, String> {
+    let mut settings = read_settings(&app)?;
+    settings.close_launcher_on_game_start = Some(enabled);
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
+}
+
+#[tauri::command]
+fn close_launcher(app: AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -524,6 +550,50 @@ fn set_install_dir(app: AppHandle, install_dir: String) -> Result<LauncherStatus
 }
 
 #[tauri::command]
+async fn move_game_installation(
+    app: AppHandle,
+    destination_parent: String,
+    control: State<'_, InstallControl>,
+) -> Result<MoveInstallationResult, String> {
+    if !running_game_processes(&selected_install_dir(&app)?)?.is_empty() {
+        return Err("Feche o Project Zomboid antes de mover ou excluir a instalação.".into());
+    }
+    if control.busy.swap(true, Ordering::AcqRel) {
+        return Err("Aguarde a operação atual terminar.".into());
+    }
+
+    let app_for_move = app.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        move_game_installation_inner(&app_for_move, &destination_parent)
+    })
+    .await
+    .map_err(|_| "A movimentação da instalação foi interrompida inesperadamente.".to_string());
+    control.busy.store(false, Ordering::Release);
+    result?
+}
+
+#[tauri::command]
+async fn delete_game_installation(
+    app: AppHandle,
+    control: State<'_, InstallControl>,
+) -> Result<(), String> {
+    if !running_game_processes(&selected_install_dir(&app)?)?.is_empty() {
+        return Err("Feche o Project Zomboid antes de mover ou excluir a instalação.".into());
+    }
+    if control.busy.swap(true, Ordering::AcqRel) {
+        return Err("Aguarde a operação atual terminar.".into());
+    }
+
+    let app_for_delete = app.clone();
+    let result =
+        tokio::task::spawn_blocking(move || delete_game_installation_inner(&app_for_delete))
+            .await
+            .map_err(|_| "A exclusão da instalação foi interrompida inesperadamente.".to_string());
+    control.busy.store(false, Ordering::Release);
+    result?
+}
+
+#[tauri::command]
 async fn install_game(app: AppHandle, control: State<'_, InstallControl>) -> Result<(), String> {
     if control.busy.swap(true, Ordering::AcqRel) {
         return Err("A instalação já está em andamento.".into());
@@ -561,7 +631,17 @@ fn cancel_install(control: State<'_, InstallControl>) {
 }
 
 #[tauri::command]
-fn launch_game(app: AppHandle) -> Result<(), String> {
+fn launch_game(app: AppHandle, control: State<'_, InstallControl>) -> Result<(), String> {
+    if control.busy.swap(true, Ordering::AcqRel) {
+        return Err("Aguarde a operação atual terminar.".into());
+    }
+
+    let result = launch_game_inner(app);
+    control.busy.store(false, Ordering::Release);
+    result
+}
+
+fn launch_game_inner(app: AppHandle) -> Result<(), String> {
     let install_dir = selected_install_dir(&app)?;
     if !is_game_install(&install_dir) {
         return Err("A instalação do jogo não foi encontrada. Instale o jogo novamente.".into());
@@ -1322,6 +1402,288 @@ fn is_game_install(path: &Path) -> bool {
         && path.join("jre64").is_dir()
         && path.join("Start-PZ-NoSteam.cmd").is_file()
         && path.join("pzopt-launch.cmd").is_file()
+}
+
+fn move_game_installation_inner(
+    app: &AppHandle,
+    destination_parent: &str,
+) -> Result<MoveInstallationResult, String> {
+    let source = canonical_game_installation(&selected_install_dir(app)?)?;
+    if !running_game_processes(&source)?.is_empty() {
+        return Err("Feche o Project Zomboid antes de mover ou excluir a instalação.".into());
+    }
+    let destination_parent = PathBuf::from(destination_parent);
+    if !destination_parent.is_absolute() {
+        return Err("Escolha uma pasta de destino válida.".into());
+    }
+    let destination_parent = fs::canonicalize(destination_parent)
+        .map_err(|_| "A pasta de destino não existe ou não pode ser acessada.".to_string())?;
+    if !destination_parent.is_dir() {
+        return Err("Escolha uma pasta de destino válida.".into());
+    }
+    if destination_parent.starts_with(&source) {
+        return Err("A pasta de destino não pode ficar dentro da instalação atual.".into());
+    }
+
+    let folder_name = source
+        .file_name()
+        .ok_or_else(|| "A pasta da instalação não é válida.".to_string())?;
+    let destination = destination_parent.join(folder_name);
+    if destination == source {
+        return Err("Escolha uma pasta de destino diferente da atual.".into());
+    }
+    if fs::symlink_metadata(&destination).is_ok() {
+        return Err("Já existe uma pasta com esse nome no destino escolhido.".into());
+    }
+
+    let mut settings = read_settings(app)?;
+    let script_relative_path = settings
+        .launch_script
+        .as_deref()
+        .and_then(|script| relative_path_inside_install(script, &source));
+    let mods_relative_path = settings
+        .mods_dir
+        .as_deref()
+        .and_then(|mods_dir| relative_path_inside_install(mods_dir, &source));
+    settings.install_dir = Some(destination.to_string_lossy().into_owned());
+    if let Some(relative_path) = script_relative_path {
+        settings.launch_script = Some(
+            destination
+                .join(relative_path)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if let Some(relative_path) = mods_relative_path {
+        settings.mods_dir = Some(
+            destination
+                .join(relative_path)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+
+    let was_renamed = match fs::rename(&source, &destination) {
+        Ok(()) => true,
+        Err(error) if is_cross_device_error(&error) => {
+            copy_installation_to_destination(&source, &destination, &destination_parent)?;
+            false
+        }
+        Err(_) => {
+            return Err(
+                "Não foi possível mover a instalação. Verifique as permissões da pasta de destino."
+                    .into(),
+            );
+        }
+    };
+
+    if write_settings(app, &settings).is_err() {
+        if was_renamed {
+            let _ = fs::rename(&destination, &source);
+        } else {
+            let _ = fs::remove_dir_all(&destination);
+        }
+        return Err(
+            "Não foi possível salvar o novo local. A instalação original foi mantida.".into(),
+        );
+    }
+
+    let original_removed = was_renamed || fs::remove_dir_all(&source).is_ok();
+    Ok(MoveInstallationResult { original_removed })
+}
+
+fn delete_game_installation_inner(app: &AppHandle) -> Result<(), String> {
+    let install_dir = selected_install_dir(app)?;
+    let install_dir = canonical_game_installation(&install_dir)?;
+    if !running_game_processes(&install_dir)?.is_empty() {
+        return Err("Feche o Project Zomboid antes de mover ou excluir a instalação.".into());
+    }
+
+    let mut settings = read_settings(app)?;
+    let previous_settings = settings.clone();
+    let reset_launch_script = settings
+        .launch_script
+        .as_deref()
+        .is_some_and(|script| relative_path_inside_install(script, &install_dir).is_some());
+    let reset_mods_dir = settings
+        .mods_dir
+        .as_deref()
+        .is_some_and(|mods_dir| relative_path_inside_install(mods_dir, &install_dir).is_some());
+    if reset_launch_script {
+        settings.launch_script = None;
+    }
+    if reset_mods_dir {
+        settings.mods_dir = None;
+    }
+    if reset_launch_script || reset_mods_dir {
+        write_settings(app, &settings)?;
+    }
+
+    if fs::remove_dir_all(&install_dir).is_err() {
+        if (reset_launch_script || reset_mods_dir)
+            && write_settings(app, &previous_settings).is_err()
+        {
+            return Err(
+                "Não foi possível excluir a instalação nem restaurar as configurações anteriores."
+                    .into(),
+            );
+        }
+        return Err(
+            "Não foi possível excluir a instalação. Verifique as permissões da pasta.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn canonical_game_installation(path: &Path) -> Result<PathBuf, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|_| "A instalação não foi encontrada ou está incompleta.".to_string())?;
+    if is_reparse_point(&metadata) || !metadata.is_dir() {
+        return Err("A instalação não foi encontrada ou está incompleta.".into());
+    }
+    let canonical = fs::canonicalize(path)
+        .map_err(|_| "A instalação não foi encontrada ou está incompleta.".to_string())?;
+    if !is_game_install(&canonical) {
+        return Err("A instalação não foi encontrada ou está incompleta.".into());
+    }
+    Ok(canonical)
+}
+
+fn relative_path_inside_install(path: &str, install_dir: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path)
+        .ok()?
+        .strip_prefix(install_dir)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn copy_installation_to_destination(
+    source: &Path,
+    destination: &Path,
+    destination_parent: &Path,
+) -> Result<(), String> {
+    let required_space = installation_size(source)?
+        .checked_add(DISK_MARGIN)
+        .ok_or_else(|| "O tamanho da instalação não é válido.".to_string())?;
+    let free_space = available_space(destination_parent)
+        .map_err(|_| "Não foi possível verificar o espaço livre no destino.".to_string())?;
+    if free_space < required_space {
+        return Err("Não há espaço livre suficiente na unidade de destino.".into());
+    }
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staging = destination_parent.join(format!(
+        ".pz-launcher-move-{}-{timestamp}",
+        std::process::id()
+    ));
+    fs::create_dir(&staging)
+        .map_err(|_| "Não foi possível criar a pasta temporária no destino.".to_string())?;
+
+    let copy_result = copy_installation_contents(source, &staging);
+    if copy_result.is_err() || !is_game_install(&staging) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(copy_result.err().unwrap_or_else(|| {
+            "A cópia da instalação não passou pela verificação. A original foi mantida.".into()
+        }));
+    }
+
+    if fs::rename(&staging, destination).is_err() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(
+            "Não foi possível finalizar a cópia no destino. A instalação original foi mantida."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn installation_size(path: &Path) -> Result<u64, String> {
+    let mut total = 0u64;
+    for entry in
+        fs::read_dir(path).map_err(|_| "Não foi possível ler a instalação atual.".to_string())?
+    {
+        let entry = entry.map_err(|_| "Não foi possível ler a instalação atual.".to_string())?;
+        let metadata = fs::symlink_metadata(entry.path())
+            .map_err(|_| "Não foi possível ler um arquivo da instalação.".to_string())?;
+        if is_reparse_point(&metadata) {
+            return Err(
+                "A instalação contém um link simbólico e não pode ser movida com segurança.".into(),
+            );
+        }
+        let size = if metadata.is_dir() {
+            installation_size(&entry.path())?
+        } else if metadata.is_file() {
+            metadata.len()
+        } else {
+            return Err("A instalação contém um tipo de arquivo não suportado.".into());
+        };
+        total = total
+            .checked_add(size)
+            .ok_or_else(|| "O tamanho da instalação não é válido.".to_string())?;
+    }
+    Ok(total)
+}
+
+fn copy_installation_contents(source: &Path, destination: &Path) -> Result<(), String> {
+    for entry in
+        fs::read_dir(source).map_err(|_| "Não foi possível ler a instalação atual.".to_string())?
+    {
+        let entry = entry.map_err(|_| "Não foi possível ler a instalação atual.".to_string())?;
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        let metadata = fs::symlink_metadata(&source_path)
+            .map_err(|_| "Não foi possível ler um arquivo da instalação.".to_string())?;
+        if is_reparse_point(&metadata) {
+            return Err(
+                "A instalação contém um link simbólico e não pode ser movida com segurança.".into(),
+            );
+        }
+        if metadata.is_dir() {
+            fs::create_dir(&destination_path).map_err(|_| {
+                "Não foi possível criar uma pasta no destino escolhido.".to_string()
+            })?;
+            copy_installation_contents(&source_path, &destination_path)?;
+        } else if metadata.is_file() {
+            fs::copy(&source_path, &destination_path).map_err(|_| {
+                "Não foi possível copiar todos os arquivos. A instalação original foi mantida."
+                    .to_string()
+            })?;
+        } else {
+            return Err("A instalação contém um tipo de arquivo não suportado.".into());
+        }
+    }
+    Ok(())
+}
+
+fn is_cross_device_error(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(17)
+    }
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(18)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 async fn install_game_inner(app: AppHandle, cancelled: Arc<AtomicBool>) -> Result<(), String> {
@@ -2698,6 +3060,12 @@ fn emit_progress(app: &AppHandle, stage: &str, completed: u64, total: u64) {
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             app.handle()
@@ -2714,6 +3082,8 @@ pub fn run() {
             get_launcher_settings,
             set_launcher_language,
             set_mod_activation_options,
+            set_close_launcher_on_game_start,
+            close_launcher,
             set_mods_dir,
             set_launch_script,
             set_game_archive_url,
@@ -2723,6 +3093,8 @@ pub fn run() {
             get_installed_mod_thumbnail,
             remove_installed_mods,
             set_install_dir,
+            move_game_installation,
+            delete_game_installation,
             install_game,
             install_mods,
             cancel_install,

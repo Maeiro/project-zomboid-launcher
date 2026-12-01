@@ -14,6 +14,10 @@ type LauncherStatus = {
   busy: boolean;
 };
 
+type MoveInstallationResult = {
+  originalRemoved: boolean;
+};
+
 type GameProcess = {
   processId: number;
   name: string;
@@ -31,6 +35,7 @@ type LauncherSettings = {
   customModsArchiveUrl: boolean;
   autoActivatePackageMods: boolean;
   appendPackageMods: boolean;
+  closeLauncherOnGameStart: boolean;
 };
 
 type InstallProgress = {
@@ -76,6 +81,7 @@ type RemoveModsResult = {
 
 type Page = "game" | "mods" | "settings";
 type Operation = "game" | "mods" | "remove" | null;
+type InstallationAction = "moving" | "deleting" | null;
 type ModFilter = "all" | "package" | "outside";
 type AppUpdateState = "checking" | "current" | "available" | "installing" | "restarting" | "error";
 type GameProcessState = "checking" | "running" | "notRunning" | "unavailable";
@@ -125,6 +131,16 @@ function progressPercent(progress: InstallProgress | null) {
   return Math.min(100, Math.round((progress.completed / progress.total) * 100));
 }
 
+function pathFolderName(path: string) {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? "";
+}
+
+function joinFolderPath(parent: string, folderName: string) {
+  const trimmedParent = parent.replace(/[\\/]+$/, "");
+  const separator = parent.includes("\\") ? "\\" : "/";
+  return trimmedParent ? `${trimmedParent}${separator}${folderName}` : `${separator}${folderName}`;
+}
+
 function App() {
   const preview = import.meta.env.DEV
     ? new URLSearchParams(window.location.search).get("preview")
@@ -160,15 +176,19 @@ function App() {
           customModsArchiveUrl: false,
           autoActivatePackageMods: true,
           appendPackageMods: false,
+          closeLauncherOnGameStart: false,
         }
       : null,
   );
   const [settingsBusy, setSettingsBusy] = useState(false);
+  const [installationAction, setInstallationAction] = useState<InstallationAction>(null);
   const [gameProcesses, setGameProcesses] = useState<GameProcess[]>([]);
   const [gameProcessState, setGameProcessState] = useState<GameProcessState>(previewMode ? "notRunning" : "checking");
   const [showForceStopConfirmation, setShowForceStopConfirmation] = useState(false);
   const [forceStoppingGame, setForceStoppingGame] = useState(false);
   const gameProcessCheckInFlight = useRef<Promise<void> | null>(null);
+  const lastObservedGameRunning = useRef<boolean | null>(null);
+  const closeLauncherOnGameStartRef = useRef(false);
   const [page, setPage] = useState<Page>(modsPreview ? "mods" : "game");
   const [modsLibrary, setModsLibrary] = useState<InstalledModsSnapshot | null>(
     modsPreview ? previewMods : null,
@@ -215,8 +235,14 @@ function App() {
 
     const request = invoke<GameProcess[]>("get_running_game_processes")
       .then((processes) => {
+        const isRunning = processes.length > 0;
+        const startedSinceLastCheck = lastObservedGameRunning.current === false && isRunning;
+        lastObservedGameRunning.current = isRunning;
         setGameProcesses(processes);
-        setGameProcessState(processes.length ? "running" : "notRunning");
+        setGameProcessState(isRunning ? "running" : "notRunning");
+        if (startedSinceLastCheck && closeLauncherOnGameStartRef.current) {
+          void invoke("close_launcher").catch(() => undefined);
+        }
       })
       .catch(() => setGameProcessState("unavailable"))
       .finally(() => {
@@ -353,6 +379,10 @@ function App() {
   }, [language]);
 
   useEffect(() => {
+    closeLauncherOnGameStartRef.current = launcherSettings?.closeLauncherOnGameStart ?? false;
+  }, [launcherSettings?.closeLauncherOnGameStart]);
+
+  useEffect(() => {
     if (previewMode) return;
 
     let unlisten: (() => void) | undefined;
@@ -424,6 +454,21 @@ function App() {
     }
   }
 
+  async function saveCloseLauncherOnGameStart(enabled: boolean) {
+    setSettingsBusy(true);
+    try {
+      const settings = await invoke<LauncherSettings>("set_close_launcher_on_game_start", { enabled });
+      setLauncherSettings(settings);
+      setMessage("Preferência de fechamento do launcher salva.");
+      setMessageType("success");
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
   async function chooseFolder() {
     setSettingsBusy(true);
     try {
@@ -444,6 +489,64 @@ function App() {
       setMessage("Não foi possível usar essa pasta. Escolha outra e tente novamente.");
       setMessageType("error");
     } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function moveGameInstallation(destinationParent: string): Promise<boolean> {
+    if (previewMode) return false;
+
+    setSettingsBusy(true);
+    setInstallationAction("moving");
+    try {
+      const result = await invoke<MoveInstallationResult>("move_game_installation", {
+        destinationParent,
+      });
+      const [nextStatus, nextSettings] = await Promise.all([
+        invoke<LauncherStatus>("get_status"),
+        invoke<LauncherSettings>("get_launcher_settings"),
+      ]);
+      setStatus(nextStatus);
+      setLauncherSettings(nextSettings);
+      setModsPath(nextSettings.modsDir);
+      setMessage(result.originalRemoved
+        ? "A instalação foi movida com sucesso."
+        : "A instalação foi movida, mas a cópia anterior não pôde ser removida.");
+      setMessageType(result.originalRemoved ? "success" : "warning");
+      return true;
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+      return false;
+    } finally {
+      setInstallationAction(null);
+      setSettingsBusy(false);
+    }
+  }
+
+  async function deleteGameInstallation(): Promise<boolean> {
+    if (previewMode) return false;
+
+    setSettingsBusy(true);
+    setInstallationAction("deleting");
+    try {
+      await invoke("delete_game_installation");
+      const [nextStatus, nextSettings] = await Promise.all([
+        invoke<LauncherStatus>("get_status"),
+        invoke<LauncherSettings>("get_launcher_settings"),
+      ]);
+      setStatus(nextStatus);
+      setLauncherSettings(nextSettings);
+      setModsPath(nextSettings.modsDir);
+      setMessage("A instalação do jogo foi excluída.");
+      setMessageType("success");
+      return true;
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+      return false;
+    } finally {
+      setInstallationAction(null);
       setSettingsBusy(false);
     }
   }
@@ -904,12 +1007,18 @@ function App() {
             gameRunning={gameIsRunning}
             onLanguageChange={saveLanguage}
             onSaveModActivationOptions={saveModActivationOptions}
+            onSaveCloseLauncherOnGameStart={saveCloseLauncherOnGameStart}
             installDir={status?.installDir ?? null}
+            installationInstalled={status?.installed ?? false}
+            installationAction={installationAction}
             settings={launcherSettings}
             disabled={busy || launching || appUpdating || settingsBusy || previewMode}
             message={message}
             messageType={messageType}
+            onClearMessage={() => setMessage("")}
             onChooseGameFolder={chooseFolder}
+            onMoveGameInstallation={moveGameInstallation}
+            onDeleteGameInstallation={deleteGameInstallation}
             onChooseModsFolder={chooseModsFolder}
             onUseDefaultModsFolder={useDefaultModsFolder}
             onChooseLaunchScript={chooseLaunchScript}
@@ -1154,12 +1263,18 @@ type SettingsPageProps = {
   gameRunning: boolean;
   onLanguageChange: (language: Language) => void;
   onSaveModActivationOptions: (autoActivatePackageMods: boolean, appendPackageMods: boolean) => Promise<void>;
+  onSaveCloseLauncherOnGameStart: (enabled: boolean) => Promise<void>;
   installDir: string | null;
+  installationInstalled: boolean;
+  installationAction: InstallationAction;
   settings: LauncherSettings | null;
   disabled: boolean;
   message: string;
   messageType: "error" | "success" | "warning";
+  onClearMessage: () => void;
   onChooseGameFolder: () => void;
+  onMoveGameInstallation: (destinationParent: string) => Promise<boolean>;
+  onDeleteGameInstallation: () => Promise<boolean>;
   onChooseModsFolder: () => void;
   onUseDefaultModsFolder: () => void;
   onChooseLaunchScript: () => void;
@@ -1175,12 +1290,18 @@ function SettingsPage({
   gameRunning,
   onLanguageChange,
   onSaveModActivationOptions,
+  onSaveCloseLauncherOnGameStart,
   installDir,
+  installationInstalled,
+  installationAction,
   settings,
   disabled,
   message,
   messageType,
+  onClearMessage,
   onChooseGameFolder,
+  onMoveGameInstallation,
+  onDeleteGameInstallation,
   onChooseModsFolder,
   onUseDefaultModsFolder,
   onChooseLaunchScript,
@@ -1194,6 +1315,13 @@ function SettingsPage({
   const controlsDisabled = disabled || !settings;
   const [gameArchiveUrl, setGameArchiveUrl] = useState(settings?.gameArchiveUrl ?? "");
   const [modsArchiveUrl, setModsArchiveUrl] = useState(settings?.modsArchiveUrl ?? "");
+  const [pendingMoveParent, setPendingMoveParent] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState(false);
+  const [destinationDialogError, setDestinationDialogError] = useState("");
+  const installationFolderName = installDir ? pathFolderName(installDir) : "";
+  const moveDestination = pendingMoveParent && installationFolderName
+    ? joinFolderPath(pendingMoveParent, installationFolderName)
+    : "";
 
   useEffect(() => {
     setGameArchiveUrl(settings?.gameArchiveUrl ?? "");
@@ -1203,7 +1331,32 @@ function SettingsPage({
     setModsArchiveUrl(settings?.modsArchiveUrl ?? "");
   }, [settings?.modsArchiveUrl]);
 
+  async function chooseInstallationMoveDestination() {
+    setDestinationDialogError("");
+    onClearMessage();
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: t("Escolha a pasta onde a instalação será movida"),
+      });
+      if (selected && !Array.isArray(selected)) setPendingMoveParent(selected);
+    } catch (error) {
+      setDestinationDialogError(String(error));
+    }
+  }
+
+  async function confirmMoveInstallation() {
+    if (!pendingMoveParent) return;
+    if (await onMoveGameInstallation(pendingMoveParent)) setPendingMoveParent(null);
+  }
+
+  async function confirmDeleteInstallation() {
+    if (await onDeleteGameInstallation()) setPendingDelete(false);
+  }
+
   return (
+    <>
     <section className="settings-panel page-view" aria-labelledby="settings-title">
       <header className="settings-heading">
         <span className="mods-eyebrow">{t("PREFERÊNCIAS DO LAUNCHER")}</span>
@@ -1248,6 +1401,37 @@ function SettingsPage({
         </button>
       </div>
 
+      <div className="settings-row installation-management-row">
+        <span className="settings-icon" aria-hidden="true"><FolderIcon /></span>
+        <div className="settings-copy">
+          <div className="settings-title-row"><h2>{t("Gerenciar instalação")}</h2></div>
+          <p>{t("Mova a instalação para outra pasta ou exclua os arquivos do jogo.")}</p>
+          {!installationInstalled && <p>{t("Uma instalação válida é necessária para mover ou excluir os arquivos.")}</p>}
+        </div>
+        <div className="settings-actions installation-management-actions">
+          <button
+            className="folder-button settings-action"
+            type="button"
+            onClick={() => void chooseInstallationMoveDestination()}
+            disabled={controlsDisabled || gameRunning || !installationInstalled}
+          >
+            {t("Mover instalação")}
+          </button>
+          <button
+            className="folder-button settings-action installation-delete-action"
+            type="button"
+            onClick={() => {
+              onClearMessage();
+              setPendingDelete(true);
+            }}
+            disabled={controlsDisabled || gameRunning || !installationInstalled}
+          >
+            {t("Excluir instalação")}
+          </button>
+        </div>
+      </div>
+      {destinationDialogError && <div className="message error" role="alert">{t(destinationDialogError)}</div>}
+
       <div className="settings-row">
         <span className="settings-icon" aria-hidden="true"><FolderIcon /></span>
         <div className="settings-copy">
@@ -1290,6 +1474,27 @@ function SettingsPage({
             </button>
           )}
         </div>
+      </div>
+
+      <div className="settings-source">
+        <div className="settings-source-heading">
+          <div>
+            <h2>{t("Fechamento do launcher")}</h2>
+            <p>{t("O launcher pode fechar sozinho quando detectar que o Project Zomboid iniciou.")}</p>
+          </div>
+        </div>
+        <label className="settings-checkbox-row">
+          <input
+            type="checkbox"
+            checked={settings?.closeLauncherOnGameStart ?? false}
+            onChange={(event) => void onSaveCloseLauncherOnGameStart(event.target.checked)}
+            disabled={controlsDisabled}
+          />
+          <span>
+            <strong>{t("Fechar o launcher quando o jogo iniciar")}</strong>
+            <small>{t("A opção fica desativada por padrão. Um jogo que já estava aberto ao iniciar o launcher não acionará o fechamento.")}</small>
+          </span>
+        </label>
       </div>
 
       <div className="settings-source">
@@ -1415,6 +1620,66 @@ function SettingsPage({
         </div>
       )}
     </section>
+    {pendingMoveParent && moveDestination && (
+      <div className="modal-backdrop">
+        <section className="installation-action-modal" role="dialog" aria-modal="true" aria-labelledby="move-installation-title">
+          <span className="mods-eyebrow">{t("MOVER INSTALAÇÃO")}</span>
+          <h2 id="move-installation-title">{t("Mover a instalação atual?")}</h2>
+          <p>{t("A instalação será movida para a pasta abaixo. Se estiver em outra unidade, o launcher copia os arquivos e confere os arquivos essenciais antes de remover a origem.")}</p>
+          <div className="installation-destination">
+            <span>{t("Novo local")}</span>
+            <strong>{moveDestination}</strong>
+          </div>
+          {message && messageType === "error" && (
+            <div className="message error" role="alert"><span>{t(message)}</span></div>
+          )}
+          <div className="modal-actions">
+            <button className="folder-button" type="button" onClick={() => setPendingMoveParent(null)} disabled={installationAction !== null}>
+              {t("Cancelar")}
+            </button>
+            <button
+              className="primary-button installation-confirm-button"
+              type="button"
+              onClick={() => void confirmMoveInstallation()}
+              disabled={installationAction !== null || controlsDisabled || gameRunning}
+              aria-busy={installationAction === "moving"}
+            >
+              {installationAction === "moving" && <span className="button-spinner small" aria-hidden="true" />}
+              {t(installationAction === "moving" ? "Movendo instalação…" : "Mover instalação")}
+            </button>
+          </div>
+        </section>
+      </div>
+    )}
+    {pendingDelete && (
+      <div className="modal-backdrop">
+        <section className="installation-action-modal installation-delete-modal" role="dialog" aria-modal="true" aria-labelledby="delete-installation-title">
+          <span className="mods-eyebrow">{t("EXCLUSÃO PERMANENTE")}</span>
+          <h2 id="delete-installation-title">{t("Excluir a instalação atual?")}</h2>
+          <p>{t("Todos os arquivos desta pasta serão excluídos permanentemente. Arquivos fora dela, como saves e mods armazenados no perfil do usuário, não serão removidos.")}</p>
+          {installDir && <div className="installation-destination"><span>{t("Pasta a excluir")}</span><strong>{installDir}</strong></div>}
+          {message && messageType === "error" && (
+            <div className="message error" role="alert"><span>{t(message)}</span></div>
+          )}
+          <div className="modal-actions">
+            <button className="folder-button" type="button" onClick={() => setPendingDelete(false)} disabled={installationAction !== null}>
+              {t("Cancelar")}
+            </button>
+            <button
+              className="installation-delete-confirm"
+              type="button"
+              onClick={() => void confirmDeleteInstallation()}
+              disabled={installationAction !== null || controlsDisabled || gameRunning}
+              aria-busy={installationAction === "deleting"}
+            >
+              {installationAction === "deleting" && <span className="button-spinner small" aria-hidden="true" />}
+              {t(installationAction === "deleting" ? "Excluindo instalação…" : "Excluir instalação")}
+            </button>
+          </div>
+        </section>
+      </div>
+    )}
+    </>
   );
 }
 
