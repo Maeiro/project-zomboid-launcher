@@ -621,7 +621,7 @@ function App() {
       const settings = await invoke<LauncherSettings>("set_mods_dir", { modsDir: selected });
       setLauncherSettings(settings);
       setModsPath(settings.modsDir);
-      await refreshInstalledMods();
+      await refreshMods();
       setMessage("Pasta de mods alterada. Os arquivos da pasta anterior não foram movidos.");
       setMessageType("success");
     } catch (error) {
@@ -638,7 +638,7 @@ function App() {
       const settings = await invoke<LauncherSettings>("set_mods_dir", { modsDir: null });
       setLauncherSettings(settings);
       setModsPath(settings.modsDir);
-      await refreshInstalledMods();
+      await refreshMods();
       setMessage("Pasta padrão do perfil restaurada. Os arquivos da pasta anterior não foram movidos.");
       setMessageType("success");
     } catch (error) {
@@ -833,7 +833,7 @@ function App() {
       });
       let listRefreshFailed = false;
       try {
-        await refreshInstalledMods();
+        await refreshMods();
       } catch {
         listRefreshFailed = true;
       }
@@ -2278,14 +2278,14 @@ function packageVersionDisplay(status: ModPackageUpdateStatus, checking: boolean
         tone: "current",
         mark: "✓",
         title: t("Pacote atualizado"),
-        description: t("A cópia instalada corresponde à versão do Drive."),
+        description: t("A revisão do pacote confere e as pastas dos mods estão presentes."),
       };
     case "updateAvailable":
       return {
         tone: "outdated",
         mark: "↑",
         title: t("Atualização disponível"),
-        description: t("O pacote no Drive mudou desde a última instalação."),
+        description: t("O pacote no Drive mudou ou há mods faltando na pasta local."),
       };
     case "unavailable":
       return {

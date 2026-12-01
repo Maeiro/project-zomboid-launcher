@@ -500,8 +500,23 @@ async fn check_mods_package_update(app: AppHandle) -> Result<ModPackageUpdateSta
         });
     };
 
+    let PackageManifest {
+        mods: package_mods,
+        source_revision,
+    } = manifest;
+    let mods_dir = user_mods_dir(&app)?;
+    let package_mods_installed =
+        tokio::task::spawn_blocking(move || package_mods_are_installed(&mods_dir, &package_mods))
+            .await
+            .map_err(|_| "Não foi possível conferir os mods instalados.".to_string())??;
+    if !package_mods_installed {
+        return Ok(ModPackageUpdateStatus {
+            state: "updateAvailable".into(),
+        });
+    }
+
     let latest_revision = fetch_remote_mods_revision(&app).await?;
-    let state = if let Some(installed_revision) = manifest.source_revision {
+    let state = if let Some(installed_revision) = source_revision {
         if installed_revision == latest_revision.fingerprint {
             "upToDate"
         } else {
@@ -908,12 +923,12 @@ fn read_settings(app: &AppHandle) -> Result<Settings, String> {
 
     let installer_language_path = path.with_file_name("installer-language.txt");
     if let Ok(installer_language) = fs::read_to_string(&installer_language_path) {
-        if settings.language.is_none() {
-            let installer_language = installer_language.trim();
-            if matches!(installer_language, "en" | "pt-BR") {
-                settings.language = Some(installer_language.to_string());
-                write_settings(app, &settings)?;
-            }
+        let installer_language = installer_language.trim();
+        if matches!(installer_language, "en" | "pt-BR")
+            && settings.language.as_deref() != Some(installer_language)
+        {
+            settings.language = Some(installer_language.to_string());
+            write_settings(app, &settings)?;
         }
         let _ = fs::remove_file(installer_language_path);
     }
@@ -1096,6 +1111,47 @@ fn read_package_manifest(app: &AppHandle) -> Option<PackageManifest> {
     let path = package_manifest_path(app).ok()?;
     let bytes = fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+fn package_mods_are_installed(
+    mods_dir: &Path,
+    package_mods: &[ModInstallSummary],
+) -> Result<bool, String> {
+    if package_mods.is_empty() {
+        return Ok(true);
+    }
+
+    let root_metadata = match fs::symlink_metadata(mods_dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("Não foi possível acessar a pasta de mods.".to_string()),
+    };
+    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+        return Err("A pasta de mods não é um diretório válido.".into());
+    }
+
+    let root = fs::canonicalize(mods_dir)
+        .map_err(|_| "Não foi possível acessar a pasta de mods.".to_string())?;
+    for package_mod in package_mods {
+        if !is_safe_mod_folder_name(&package_mod.folder_name) {
+            return Ok(false);
+        }
+
+        let mod_dir = root.join(&package_mod.folder_name);
+        let metadata = match fs::symlink_metadata(&mod_dir) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err("Não foi possível acessar uma pasta de mod.".to_string()),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Ok(false);
+        }
+        if read_installed_mod_info(&root, &mod_dir)?.is_none() {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
 }
 
 fn legacy_package_update_state(
