@@ -287,6 +287,40 @@ fn get_mods_path(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn open_configured_folder(app: AppHandle, folder: String) -> Result<(), String> {
+    let (path, missing_error) = match folder.as_str() {
+        "game" => (
+            selected_install_dir(&app)?,
+            "A pasta do jogo não existe ou não pode ser acessada.",
+        ),
+        "mods" => (
+            user_mods_dir(&app)?,
+            "A pasta de mods não existe ou não pode ser acessada.",
+        ),
+        _ => return Err("A pasta solicitada não é válida.".into()),
+    };
+
+    if !path.is_dir() {
+        return Err(missing_error.into());
+    }
+
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| "Não foi possível abrir a pasta no Explorer.".into())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("Abrir pastas no Explorer está disponível apenas no Windows.".into())
+    }
+}
+
+#[tauri::command]
 fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, String> {
     let settings = read_settings(&app)?;
     let install_dir = selected_install_dir(&app)?;
@@ -2676,6 +2710,7 @@ pub fn run() {
             get_running_game_processes,
             force_stop_game,
             get_mods_path,
+            open_configured_folder,
             get_launcher_settings,
             set_launcher_language,
             set_mod_activation_options,

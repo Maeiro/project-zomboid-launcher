@@ -198,6 +198,17 @@ function App() {
     setStatus(next);
   }
 
+  async function openFolderInExplorer(folder: "game" | "mods") {
+    if (previewMode) return;
+
+    try {
+      await invoke("open_configured_folder", { folder });
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    }
+  }
+
   function refreshGameProcesses(): Promise<void> {
     if (previewMode) return Promise.resolve();
     if (gameProcessCheckInFlight.current) return gameProcessCheckInFlight.current;
@@ -860,6 +871,8 @@ function App() {
             language={language}
             gameRunning={gameIsRunning}
             modsPath={modsPath}
+            foldersDisabled={busy || launching || appUpdating || previewMode}
+            onOpenModsFolder={() => void openFolderInExplorer("mods")}
             snapshot={modsLibrary}
             loading={modsLoading}
             busy={busy}
@@ -926,6 +939,17 @@ function App() {
               <span>{t("Pasta do jogo")}</span>
               <strong title={status?.installDir}>{status?.installDir ?? t("Carregando...")}</strong>
             </div>
+            <button
+              className="folder-button folder-open-button"
+              type="button"
+              onClick={() => void openFolderInExplorer("game")}
+              disabled={!status?.installDir || busy || launching || appUpdating || previewMode}
+              aria-label={t("Abrir pasta do jogo")}
+              title={t("Abrir pasta do jogo")}
+            >
+              <OpenFolderIcon />
+              {t("Abrir pasta")}
+            </button>
           </div>
 
           <div
@@ -1407,6 +1431,8 @@ type ModsLibraryProps = {
   language: Language;
   gameRunning: boolean;
   modsPath: string | null;
+  foldersDisabled: boolean;
+  onOpenModsFolder: () => void;
   snapshot: InstalledModsSnapshot | null;
   loading: boolean;
   busy: boolean;
@@ -1432,6 +1458,8 @@ function ModsLibrary({
   language,
   gameRunning,
   modsPath,
+  foldersDisabled,
+  onOpenModsFolder,
   snapshot,
   loading,
   busy,
@@ -1546,6 +1574,17 @@ function ModsLibrary({
           <span>{t("Pasta de mods")}</span>
           <strong title={modsPath ?? undefined}>{modsPath ?? t("Carregando caminho…")}</strong>
         </div>
+        <button
+          className="folder-button folder-open-button"
+          type="button"
+          onClick={onOpenModsFolder}
+          disabled={!modsPath || foldersDisabled}
+          aria-label={t("Abrir pasta de mods")}
+          title={t("Abrir pasta de mods")}
+        >
+          <OpenFolderIcon />
+          {t("Abrir pasta")}
+        </button>
       </div>
 
       <div className="mods-package-row">
@@ -1760,6 +1799,10 @@ function InstalledModThumbnail({ mod, previewMode }: { mod: InstalledMod; previe
 
 function FolderIcon() {
   return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5h6l2 2h9v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" /><path d="M3.5 9h17" /></svg>;
+}
+
+function OpenFolderIcon() {
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7h6l2 2h9l-2 10h-15z" /><path d="M14 5h5v5m0-5-7 7" /></svg>;
 }
 
 function RefreshIcon() {
