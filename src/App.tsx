@@ -273,9 +273,13 @@ function App() {
     setAppUpdateState("checking");
     setAppUpdateError("");
     const request = check()
-      .then((update) => {
+      .then(async (update) => {
         setAvailableAppUpdate(update);
         setAppUpdateProgress(null);
+        if (update && !import.meta.env.DEV) {
+          await installAppUpdate(update);
+          return;
+        }
         setAppUpdateState(update ? "available" : "current");
       })
       .catch((error: unknown) => {
@@ -290,8 +294,8 @@ function App() {
     return request;
   }
 
-  async function installAppUpdate() {
-    if (!availableAppUpdate || import.meta.env.DEV || appUpdateState === "installing") return;
+  async function installAppUpdate(update: TauriUpdate) {
+    if (import.meta.env.DEV || appUpdateState === "installing") return;
 
     setAppUpdateError("");
     setAppUpdateProgress(null);
@@ -300,7 +304,7 @@ function App() {
     let contentLength = 0;
 
     try {
-      await availableAppUpdate.downloadAndInstall((event) => {
+      await update.downloadAndInstall((event) => {
         if (event.event === "Started") {
           contentLength = event.data.contentLength ?? 0;
           setAppUpdateProgress(contentLength > 0 ? 0 : null);
@@ -312,17 +316,18 @@ function App() {
         } else {
           setAppUpdateProgress(100);
         }
-      });
+      }, { restartAfterInstall: true });
       setAppUpdateState("restarting");
     } catch (error) {
+      await update.close().catch(() => undefined);
       setAppUpdateError(String(error));
-      setAppUpdateState("available");
+      setAppUpdateState("error");
     }
   }
 
   function handleAppUpdateClick() {
     if (appUpdateState === "available") {
-      void installAppUpdate();
+      if (availableAppUpdate) void installAppUpdate(availableAppUpdate);
     } else {
       void checkAppUpdate();
     }
@@ -694,7 +699,7 @@ function App() {
   }
 
   const busy = operation !== null;
-  const appUpdating = appUpdateState === "installing" || appUpdateState === "restarting";
+  const appUpdating = appUpdateState === "checking" || appUpdateState === "installing" || appUpdateState === "restarting";
   const appUpdateLabel = appUpdateState === "checking"
     ? t("Verificando atualizações...")
     : appUpdateState === "available"
@@ -722,6 +727,10 @@ function App() {
           : t("Versão {version} disponível.", { version: availableAppUpdate?.version ?? "" })
       : appUpdateState === "current"
         ? t("O launcher está atualizado. Clique para verificar novamente.")
+        : appUpdateState === "installing"
+          ? t("Baixando atualização...")
+          : appUpdateState === "restarting"
+            ? t("Reiniciando launcher...")
         : t("Verificando atualizações do launcher no GitHub.");
   const percent = progressPercent(progress);
   const progressTitle = t(progress?.stage === "installing"
@@ -826,7 +835,7 @@ function App() {
             className={`app-update-button ${appUpdateState}`}
             type="button"
             onClick={handleAppUpdateClick}
-            disabled={appUpdateState === "checking" || appUpdating || (appUpdateState === "available" && (import.meta.env.DEV || busy || launching))}
+            disabled={appUpdating || busy || launching || (appUpdateState === "available" && import.meta.env.DEV)}
             aria-busy={appUpdateState === "checking" || appUpdating}
             title={appUpdateTitle}
           >

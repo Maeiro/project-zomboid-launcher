@@ -8,7 +8,7 @@ A community launcher for Windows 10 and 11 (x64). It installs the configured Pro
 - Install or update the complete mod package and remove installed mods from the launcher.
 - Activate package mods automatically after installation, either replacing the active list or appending to it.
 - Check whether the installed mod package is out of date and recommend an update before starting the game.
-- Check for launcher updates on startup and while the app is open.
+- Automatically check, download, and install launcher updates when the app opens, with manual checks available while it is open.
 - Detect when the game is running and offer a confirmed force close.
 - Configure the game folder, mods folder, download links, and game executable or startup script.
 
