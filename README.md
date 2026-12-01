@@ -1,28 +1,72 @@
 # Project Zomboid Launcher
 
-A community launcher for Windows 10/11 x64. The interface uses React and Tauri; downloads, extraction, and starting the game are handled by the Rust backend.
+A community launcher for Windows 10 and 11 (x64). It installs the configured Project Zomboid package, manages its mod package, and starts the game through a configurable `.cmd` or `.bat` script. The desktop app is built with React, Tauri, and Rust.
 
-## For players
+## Features
 
-1. Open the Project Zomboid Launcher installer.
-2. Keep the suggested folder or choose a different one.
-3. Click **Download and install** and wait for the download and extraction to finish.
-4. Click **Play now**.
+- Download and install the game package, with support for resuming interrupted downloads.
+- Install or update the complete mod package and remove installed mods from the launcher.
+- Check whether the installed mod package is out of date and recommend an update before starting the game.
+- Check for launcher updates on startup and while the app is open.
+- Configure the game folder, mods folder, download links, and game launch script.
 
-The download is approximately 5.24 GB, and the installed game folder uses about 10 GB. Make sure around 16 GB of free space is available during installation. The launcher installs in the current user's profile and does not require administrator privileges.
+## Install and play
 
-The downloaded archive is kept next to the selected installation folder while installation is in progress and removed when installation finishes. If the download is interrupted, the next attempt tries to resume the partial file.
+1. Download the latest installer from [GitHub Releases](https://github.com/Maeiro/project-zomboid-launcher/releases/latest) and run it.
+2. Choose where to install the game, or keep the suggested folder.
+3. Click **Baixar e instalar** (Download and install) and wait for the game files to finish downloading and extracting.
+4. Click **Jogar agora** (Play now) to start the game.
 
-## Development
+The game archive is approximately 5.24 GB, and the installed game uses about 10 GB. Keep around 16 GB of free disk space during installation. The launcher installs for the current Windows user and does not require administrator privileges.
 
-Requirements: Node.js, Rust with the MSVC toolchain, and Microsoft C++ Build Tools.
+The archive is stored next to the selected game folder during installation and deleted when installation finishes. If a download is interrupted, the next attempt tries to resume it.
 
-Commands: `npm install`, `npm run tauri dev`, and `npm run tauri build`.
+## Mods
 
-The NSIS installer is generated in `src-tauri/target/release/bundle/nsis`. It installs for the current user. Tauri uses Windows WebView2 and checks for this component during launcher installation.
+The launcher installs and updates mods from the configured mod package. You can change the mods folder and package download link in **Configurações** (Settings). Mods removed from the package remain installed until you remove them from the launcher.
 
-The launcher is not digitally signed with an Authenticode certificate. SmartScreen may show a warning on first launch; make sure the installer came from the expected source.
+Close Project Zomboid before updating or removing mods. The launcher does not change the game's saved mod presets.
 
-## Publishing an update
+## Settings
 
-Update the version in `src-tauri/tauri.conf.json` and push the matching `v<version>` tag. GitHub Actions will build the signed updater artifacts, publish the release, and upload `latest.json`. The signing private key is stored in the repository's `TAURI_SIGNING_PRIVATE_KEY` secret; the public key is already configured in the app.
+Open **Configurações** (Settings) to change:
+
+- The game installation folder.
+- The mods folder.
+- The `.cmd` or `.bat` script used to start the game.
+- The Google Drive link for the game archive.
+- The Google Drive link for the mod package.
+
+The configured scripts run from their own folder. Drive links must point to files shared with launcher users.
+
+## Build from source
+
+Development requirements:
+
+- Windows 10 or 11 (x64).
+- Node.js.
+- Rust with the MSVC toolchain.
+- Microsoft C++ Build Tools.
+
+From the repository root, run:
+
+```powershell
+npm ci
+npm run tauri dev
+```
+
+To create a release build:
+
+```powershell
+npm run tauri build
+```
+
+The NSIS installer is written to `src-tauri/target/release/bundle/nsis`. Tauri uses Microsoft Edge WebView2; the installer can download its bootstrapper when needed.
+
+The Windows app is not Authenticode-signed, so SmartScreen may show a warning. Tauri updater packages use a separate signature to verify automatic updates.
+
+## Publish a release
+
+The GitHub Actions workflow builds and publishes a release when a `v*` tag is pushed. Before publishing, update `version` in `src-tauri/tauri.conf.json`; the tag must match it exactly (for example, version `1.2.0` uses tag `v1.2.0`). Push the intended commit to `main` before pushing the tag.
+
+The workflow creates signed updater artifacts and uploads `latest.json`, which the app uses to find updates. Its signing private key is stored in the GitHub Actions secret `TAURI_SIGNING_PRIVATE_KEY`; never commit or expose that key. See the [launcher release skill](.agents/skills/pz-launcher-release/SKILL.md) for the publication and updater verification steps.
