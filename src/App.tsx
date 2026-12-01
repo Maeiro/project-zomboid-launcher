@@ -74,7 +74,7 @@ type InstallModsResult = {
 };
 
 type ModPackageUpdateStatus = {
-  state: "unknown" | "upToDate" | "updateAvailable" | "unavailable";
+  state: "unknown" | "notInstalled" | "upToDate" | "updateAvailable" | "unavailable";
 };
 
 type RemoveModsResult = {
@@ -209,7 +209,7 @@ function App() {
     modsPreview ? { state: "updateAvailable" } : { state: "unknown" },
   );
   const [checkingPackageVersion, setCheckingPackageVersion] = useState(false);
-  const [showOutdatedModsPrompt, setShowOutdatedModsPrompt] = useState(false);
+  const [modsPackagePrompt, setModsPackagePrompt] = useState<"install" | "update" | null>(null);
   const packageCheckPromiseRef = useRef<Promise<ModPackageUpdateStatus> | null>(null);
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateState>(previewMode ? "current" : "checking");
   const [showStartupUpdateScreen, setShowStartupUpdateScreen] = useState(!previewMode);
@@ -732,8 +732,8 @@ function App() {
       setLaunching(true);
       try {
         const latestPackage = await checkPackageVersion();
-        if (latestPackage.state === "updateAvailable") {
-          setShowOutdatedModsPrompt(true);
+        if (latestPackage.state === "updateAvailable" || latestPackage.state === "notInstalled") {
+          setModsPackagePrompt(latestPackage.state === "notInstalled" ? "install" : "update");
           return;
         }
         await launchInstalledGame();
@@ -812,14 +812,14 @@ function App() {
   }
 
   function updateModsBeforeLaunch() {
-    setShowOutdatedModsPrompt(false);
+    setModsPackagePrompt(null);
     setPage("mods");
     setMessage("");
     void installMods();
   }
 
   function launchWithoutUpdatingMods() {
-    setShowOutdatedModsPrompt(false);
+    setModsPackagePrompt(null);
     void launchInstalledGame();
   }
 
@@ -1350,7 +1350,7 @@ function App() {
         </section>
         )}
       </section>
-      {showOutdatedModsPrompt && (
+      {modsPackagePrompt && (
         <div className="modal-backdrop">
           <section
             className="outdated-package-modal"
@@ -1358,20 +1358,24 @@ function App() {
             aria-modal="true"
             aria-labelledby="outdated-package-title"
           >
-            <span className="mods-eyebrow">{t("ATUALIZAÇÃO RECOMENDADA")}</span>
-            <h2 id="outdated-package-title">{t("Há uma versão nova dos mods")}</h2>
+            <span className="mods-eyebrow">{t(modsPackagePrompt === "install" ? "MODS RECOMENDADOS" : "ATUALIZAÇÃO RECOMENDADA")}</span>
+            <h2 id="outdated-package-title">
+              {t(modsPackagePrompt === "install" ? "Instalar os mods antes de jogar?" : "Há uma versão nova dos mods")}
+            </h2>
             <p>
-              {t("O pacote instalado está desatualizado. Recomendamos atualizar os mods antes de jogar para evitar problemas de compatibilidade.")}
+              {t(modsPackagePrompt === "install"
+                ? "O pacote de mods ainda não foi instalado. Recomendamos instalá-lo antes de jogar."
+                : "O pacote instalado está desatualizado. Recomendamos atualizar os mods antes de jogar para evitar problemas de compatibilidade.")}
             </p>
             <div className="modal-actions">
-              <button className="folder-button" type="button" onClick={() => setShowOutdatedModsPrompt(false)}>
+              <button className="folder-button" type="button" onClick={() => setModsPackagePrompt(null)}>
                 {t("Voltar")}
               </button>
               <button className="folder-button play-outdated-button" type="button" onClick={launchWithoutUpdatingMods}>
-                {t("Jogar assim mesmo")}
+                {t(modsPackagePrompt === "install" ? "Jogar sem instalar" : "Jogar assim mesmo")}
               </button>
               <button className="primary-button update-before-play-button" type="button" onClick={updateModsBeforeLaunch}>
-                {t("Atualizar mods")}
+                {t(modsPackagePrompt === "install" ? "Instalar mods" : "Atualizar mods")}
                 <DownloadIcon />
               </button>
             </div>
@@ -2286,6 +2290,13 @@ function packageVersionDisplay(status: ModPackageUpdateStatus, checking: boolean
         mark: "↑",
         title: t("Atualização disponível"),
         description: t("O pacote no Drive mudou ou há mods faltando na pasta local."),
+      };
+    case "notInstalled":
+      return {
+        tone: "outdated",
+        mark: "↓",
+        title: t("Mods não instalados"),
+        description: t("Instale o pacote recomendado antes de jogar."),
       };
     case "unavailable":
       return {

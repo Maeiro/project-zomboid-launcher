@@ -496,7 +496,7 @@ async fn get_installed_mods(app: AppHandle) -> Result<InstalledModsSnapshot, Str
 async fn check_mods_package_update(app: AppHandle) -> Result<ModPackageUpdateStatus, String> {
     let Some(manifest) = read_package_manifest(&app) else {
         return Ok(ModPackageUpdateStatus {
-            state: "unknown".into(),
+            state: "notInstalled".into(),
         });
     };
 
