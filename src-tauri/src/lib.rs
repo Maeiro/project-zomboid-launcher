@@ -15,23 +15,27 @@ use std::{
 use std::os::windows::process::CommandExt;
 
 use base64::Engine;
-use chrono::DateTime;
 use fs2::available_space;
 use futures_util::StreamExt;
 use regex::Regex;
 use reqwest::{
     Client, Response, StatusCode, Url,
-    header::{CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, RANGE},
+    header::{CONTENT_RANGE, CONTENT_TYPE, RANGE},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::{fs::OpenOptions as AsyncOpenOptions, io::AsyncWriteExt};
 use zip::ZipArchive;
 
 const DRIVE_FILE_ID: &str = "1k6HvJbW2Cpy1X1BvVXaLA3_EfZZmJKzO";
 const DRIVE_DOWNLOAD_URL: &str = "https://drive.usercontent.google.com/download?id=1k6HvJbW2Cpy1X1BvVXaLA3_EfZZmJKzO&export=download";
-const MODS_DRIVE_FILE_ID: &str = "1KVsZY6cptJLHyqXIQ7H8JGavmionZknl";
-const MODS_DRIVE_DOWNLOAD_URL: &str = "https://drive.usercontent.google.com/download?id=1KVsZY6cptJLHyqXIQ7H8JGavmionZknl&export=download";
+const MODS_DRIVE_FOLDER_ID: &str = "1pAIjDbIxr7i2kjouTanhicFdZmQ6DqIC";
+const MODS_DRIVE_FOLDER_URL: &str =
+    "https://drive.google.com/drive/folders/1pAIjDbIxr7i2kjouTanhicFdZmQ6DqIC";
+const MAX_REMOTE_MANIFEST_SIZE: u64 = 4 * 1024 * 1024;
+const MAX_DRIVE_LIST_RESPONSE_SIZE: u64 = 8 * 1024 * 1024;
+const MAX_REMOTE_DRIVE_FILES: usize = 10_000;
 const ZIP_PASSWORD: &[u8] = b"maeiro";
 #[cfg(test)]
 const EXPECTED_ARCHIVE_SIZE: u64 = 5_240_055_030;
@@ -60,7 +64,7 @@ struct Settings {
     #[serde(default)]
     game_archive_url: Option<String>,
     #[serde(default)]
-    mods_archive_url: Option<String>,
+    mods_folder_url: Option<String>,
     #[serde(default)]
     auto_activate_package_mods: Option<bool>,
     #[serde(default)]
@@ -102,8 +106,8 @@ struct LauncherSettingsSnapshot {
     custom_launch_script: bool,
     game_archive_url: String,
     custom_game_archive_url: bool,
-    mods_archive_url: String,
-    custom_mods_archive_url: bool,
+    mods_folder_url: String,
+    custom_mods_folder_url: bool,
     auto_activate_package_mods: bool,
     append_package_mods: bool,
     close_launcher_on_game_start: bool,
@@ -172,9 +176,55 @@ struct ModPackageUpdateStatus {
     state: String,
 }
 
-struct RemoteModsRevision {
+struct RemoteModsManifest {
     fingerprint: String,
-    modified_at: Option<SystemTime>,
+    mods: Vec<RemoteModArchive>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteModArchive {
+    folder_name: String,
+    archive_size: u64,
+    sha256: String,
+    id: String,
+    name: String,
+    file_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DistributionManifest {
+    version: u32,
+    mods: Vec<DistributionManifestMod>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DistributionManifestMod {
+    folder_name: String,
+    id: String,
+    name: String,
+    archive_file: String,
+    archive_size: u64,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveFileList {
+    #[serde(default)]
+    files: Vec<DriveFile>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveFile {
+    id: String,
+    name: String,
+    mime_type: String,
+    size: Option<String>,
 }
 
 struct GoogleDriveSource {
@@ -202,6 +252,8 @@ struct PackageManifest {
     mods: Vec<ModInstallSummary>,
     #[serde(default)]
     source_revision: Option<String>,
+    #[serde(default)]
+    archive_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -368,11 +420,11 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
             .clone()
             .unwrap_or_else(|| DRIVE_DOWNLOAD_URL.to_string()),
         custom_game_archive_url: settings.game_archive_url.is_some(),
-        mods_archive_url: settings
-            .mods_archive_url
+        mods_folder_url: settings
+            .mods_folder_url
             .clone()
-            .unwrap_or_else(|| MODS_DRIVE_DOWNLOAD_URL.to_string()),
-        custom_mods_archive_url: settings.mods_archive_url.is_some(),
+            .unwrap_or_else(|| MODS_DRIVE_FOLDER_URL.to_string()),
+        custom_mods_folder_url: settings.mods_folder_url.is_some(),
         auto_activate_package_mods: settings.auto_activate_package_mods.unwrap_or(true),
         append_package_mods: settings.append_package_mods.unwrap_or(false),
         close_launcher_on_game_start: settings.close_launcher_on_game_start.unwrap_or(false),
@@ -482,13 +534,13 @@ fn set_game_archive_url(
 }
 
 #[tauri::command]
-fn set_mods_archive_url(
+fn set_mods_folder_url(
     app: AppHandle,
-    mods_archive_url: Option<String>,
+    mods_folder_url: Option<String>,
 ) -> Result<LauncherSettingsSnapshot, String> {
     let mut settings = read_settings(&app)?;
-    settings.mods_archive_url = mods_archive_url
-        .map(|url| validate_google_drive_url(&url))
+    settings.mods_folder_url = mods_folder_url
+        .map(|url| validate_google_drive_folder_url(&url))
         .transpose()?;
     write_settings(&app, &settings)?;
     get_launcher_settings(app)
@@ -519,6 +571,7 @@ async fn check_mods_package_update(app: AppHandle) -> Result<ModPackageUpdateSta
     let PackageManifest {
         mods: package_mods,
         source_revision,
+        archive_hashes,
     } = manifest;
     let mods_dir = user_mods_dir(&app)?;
     let package_mods_installed =
@@ -531,15 +584,13 @@ async fn check_mods_package_update(app: AppHandle) -> Result<ModPackageUpdateSta
         });
     }
 
-    let latest_revision = fetch_remote_mods_revision(&app).await?;
-    let state = if let Some(installed_revision) = source_revision {
-        if installed_revision == latest_revision.fingerprint {
-            "upToDate"
-        } else {
-            "updateAvailable"
-        }
+    let latest = fetch_remote_mods_manifest(&app).await?;
+    let state = if source_revision.as_deref() == Some(&latest.fingerprint)
+        && archive_hashes_match(&archive_hashes, &latest.mods)
+    {
+        "upToDate"
     } else {
-        legacy_package_update_state(&app, latest_revision.modified_at)
+        "updateAvailable"
     };
 
     Ok(ModPackageUpdateStatus {
@@ -841,6 +892,13 @@ fn validate_google_drive_url(value: &str) -> Result<String, String> {
     Ok(value.trim().to_string())
 }
 
+fn validate_google_drive_folder_url(value: &str) -> Result<String, String> {
+    let folder_id = google_drive_folder_id(value)?;
+    Ok(format!(
+        "https://drive.google.com/drive/folders/{folder_id}"
+    ))
+}
+
 fn google_drive_file_id(value: &str) -> Result<String, String> {
     let url = Url::parse(value.trim())
         .map_err(|_| "Informe um link válido de compartilhamento do Google Drive.".to_string())?;
@@ -882,6 +940,37 @@ fn google_drive_file_id(value: &str) -> Result<String, String> {
     Ok(file_id)
 }
 
+fn google_drive_folder_id(value: &str) -> Result<String, String> {
+    let url = Url::parse(value.trim())
+        .map_err(|_| "Informe um link válido para a pasta pública do Google Drive.".to_string())?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("drive.google.com")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return Err("Use um link HTTPS de pasta do Google Drive.".into());
+    }
+    let folder_id = url
+        .path_segments()
+        .and_then(|segments| {
+            segments
+                .collect::<Vec<_>>()
+                .windows(2)
+                .find(|pair| pair[0] == "folders")
+                .map(|pair| pair[1].to_string())
+        })
+        .ok_or_else(|| "O link do Google Drive não contém o identificador da pasta.".to_string())?;
+    if !(10..=128).contains(&folder_id.len())
+        || !folder_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err("O identificador da pasta no link do Google Drive é inválido.".into());
+    }
+    Ok(folder_id)
+}
+
 fn game_archive_source(app: &AppHandle) -> Result<GoogleDriveSource, String> {
     let settings = read_settings(app)?;
     google_drive_source(
@@ -892,26 +981,29 @@ fn game_archive_source(app: &AppHandle) -> Result<GoogleDriveSource, String> {
     )
 }
 
-fn mods_archive_source(app: &AppHandle) -> Result<GoogleDriveSource, String> {
+fn mods_drive_folder_id(app: &AppHandle) -> Result<String, String> {
     let settings = read_settings(app)?;
-    google_drive_source(
-        settings
-            .mods_archive_url
-            .as_deref()
-            .unwrap_or(MODS_DRIVE_DOWNLOAD_URL),
-    )
+    settings
+        .mods_folder_url
+        .as_deref()
+        .map(google_drive_folder_id)
+        .unwrap_or_else(|| Ok(MODS_DRIVE_FOLDER_ID.to_string()))
 }
 
 fn google_drive_source(value: &str) -> Result<GoogleDriveSource, String> {
     let file_id = google_drive_file_id(value)?;
+    google_drive_source_by_id(&file_id)
+}
+
+fn google_drive_source_by_id(file_id: &str) -> Result<GoogleDriveSource, String> {
     let mut download_url = Url::parse("https://drive.usercontent.google.com/download")
         .map_err(|_| "Não foi possível preparar o link do Google Drive.".to_string())?;
     download_url
         .query_pairs_mut()
-        .append_pair("id", &file_id)
+        .append_pair("id", file_id)
         .append_pair("export", "download");
     Ok(GoogleDriveSource {
-        file_id,
+        file_id: file_id.to_string(),
         download_url,
     })
 }
@@ -1182,50 +1274,49 @@ fn package_mods_are_installed(
     Ok(true)
 }
 
-fn legacy_package_update_state(
-    app: &AppHandle,
-    remote_modified_at: Option<SystemTime>,
-) -> &'static str {
-    let Some(remote_modified_at) = remote_modified_at else {
-        return "unknown";
-    };
-    let local_manifest_modified_at = package_manifest_path(app)
-        .ok()
-        .and_then(|path| fs::metadata(path).ok())
-        .and_then(|metadata| metadata.modified().ok());
-    let Some(local_manifest_modified_at) = local_manifest_modified_at else {
-        return "unknown";
-    };
-
-    let clock_tolerance = Duration::from_secs(5 * 60);
-    if remote_modified_at
-        .duration_since(local_manifest_modified_at)
-        .is_ok_and(|difference| difference > clock_tolerance)
-    {
-        "updateAvailable"
-    } else if local_manifest_modified_at
-        .duration_since(remote_modified_at)
-        .is_ok_and(|difference| difference > clock_tolerance)
-    {
-        "upToDate"
-    } else {
-        "unknown"
-    }
-}
-
 fn write_package_manifest(
     app: &AppHandle,
     mods: &[ModInstallSummary],
     source_revision: Option<String>,
+    archive_hashes: BTreeMap<String, String>,
 ) -> Result<(), String> {
     let path = package_manifest_path(app)?;
     let manifest = PackageManifest {
         mods: mods.to_vec(),
         source_revision,
+        archive_hashes,
     };
     let bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|_| "Não foi possível registrar o pacote de mods.".to_string())?;
-    fs::write(path, bytes).map_err(|_| "Não foi possível registrar o pacote de mods.".to_string())
+    let temporary = path.with_file_name(format!(".mods-manifest-{}.tmp", std::process::id()));
+    let backup = path.with_file_name("mods-manifest.backup");
+    fs::write(&temporary, bytes)
+        .map_err(|_| "Não foi possível registrar o pacote de mods.".to_string())?;
+    if path.exists() {
+        let _ = fs::remove_file(&backup);
+        if fs::rename(&path, &backup).is_err() {
+            let _ = fs::remove_file(&temporary);
+            return Err("Não foi possível atualizar o registro dos mods instalados.".into());
+        }
+    }
+    if fs::rename(&temporary, &path).is_err() {
+        if backup.exists() {
+            let _ = fs::rename(&backup, &path);
+        }
+        let _ = fs::remove_file(&temporary);
+        return Err("Não foi possível atualizar o registro dos mods instalados.".into());
+    }
+    let _ = fs::remove_file(backup);
+    Ok(())
+}
+
+fn archive_hashes_match(installed: &BTreeMap<String, String>, remote: &[RemoteModArchive]) -> bool {
+    installed.len() == remote.len()
+        && remote.iter().all(|mod_info| {
+            installed
+                .get(&mod_info.folder_name.to_ascii_lowercase())
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&mod_info.sha256))
+        })
 }
 
 fn installed_mods_snapshot(app: &AppHandle) -> Result<InstalledModsSnapshot, String> {
@@ -1282,7 +1373,8 @@ fn read_saved_mod_presets(app: &AppHandle) -> Result<Vec<SavedModPreset>, String
         return Ok(Vec::new());
     }
 
-    let bytes = fs::read(path).map_err(|_| "Não foi possível ler os presets do jogo.".to_string())?;
+    let bytes =
+        fs::read(path).map_err(|_| "Não foi possível ler os presets do jogo.".to_string())?;
     let contents = String::from_utf8_lossy(&bytes);
     Ok(contents
         .lines()
@@ -1310,7 +1402,9 @@ fn activate_saved_mod_preset(app: &AppHandle, preset_name: &str) -> Result<usize
     let preset = read_saved_mod_presets(app)?
         .into_iter()
         .find(|preset| preset.name == preset_name)
-        .ok_or_else(|| "O preset escolhido não foi encontrado. Atualize a lista e tente novamente.".to_string())?;
+        .ok_or_else(|| {
+            "O preset escolhido não foi encontrado. Atualize a lista e tente novamente.".to_string()
+        })?;
 
     if !running_game_processes(&selected_install_dir(app)?)?.is_empty() {
         return Err("Feche o Project Zomboid antes de alterar a lista ativa de mods.".into());
@@ -2028,7 +2122,7 @@ async fn install_mods_inner(
     app: AppHandle,
     cancelled: Arc<AtomicBool>,
 ) -> Result<InstallModsResult, String> {
-    let source = mods_archive_source(&app)?;
+    let remote = fetch_remote_mods_manifest(&app).await?;
     let mods_dir = user_mods_dir(&app)?;
     let settings = read_settings(&app)?;
     let profile_dir = mods_dir
@@ -2037,217 +2131,505 @@ async fn install_mods_inner(
     ensure_directory(profile_dir, "Não foi possível acessar a pasta do usuário.")?;
     cleanup_mod_staging(profile_dir);
 
-    let archive_path = profile_dir.join(".pz-launcher-mods-download.zip.part");
+    let download_cache = profile_dir.join(".pz-launcher-mod-cache");
+    ensure_directory(
+        &download_cache,
+        "Não foi possível preparar o cache dos mods.",
+    )?;
     let staging = mods_staging_path(profile_dir);
     let backup = mods_backup_path(profile_dir);
+    let installed_manifest = read_package_manifest(&app);
+    let installed_hashes = installed_manifest
+        .as_ref()
+        .map(|manifest| manifest.archive_hashes.clone())
+        .unwrap_or_default();
+    let previous_summaries = installed_manifest
+        .as_ref()
+        .map(|manifest| {
+            manifest
+                .mods
+                .iter()
+                .map(|mod_info| (mod_info.folder_name.to_ascii_lowercase(), mod_info.clone()))
+                .collect::<BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
 
     let result = async {
-        let source_revision = download_mods_archive(
-            &source,
-            profile_dir,
-            &archive_path,
-            &cancelled,
-            |completed, total| {
-                emit_progress(&app, "downloading", completed, total);
-            },
-        )
-        .await?;
+        let mut pending_downloads = Vec::new();
+        let mut summaries = BTreeMap::new();
+        for remote_mod in &remote.mods {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Instalação de mods cancelada.".into());
+            }
+            let key = remote_mod.folder_name.to_ascii_lowercase();
+            let previous = previous_summaries.get(&key);
+            let expected_summary = previous.cloned().unwrap_or_else(|| ModInstallSummary {
+                folder_name: remote_mod.folder_name.clone(),
+                id: remote_mod.id.clone(),
+                name: remote_mod.name.clone(),
+                version: None,
+                supported_builds: Vec::new(),
+            });
+            let is_installed =
+                package_mods_are_installed(&mods_dir, std::slice::from_ref(&expected_summary))?;
+            let has_same_archive = installed_hashes
+                .get(&key)
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&remote_mod.sha256));
+            if has_same_archive && is_installed {
+                if let Some(previous) = previous {
+                    summaries.insert(key, previous.clone());
+                    continue;
+                }
+            }
+            pending_downloads.push(remote_mod.clone());
+        }
+
+        let total_download = pending_downloads
+            .iter()
+            .try_fold(0u64, |total, item| total.checked_add(item.archive_size))
+            .ok_or_else(|| {
+                "O tamanho do download dos mods excede o limite suportado.".to_string()
+            })?;
+        let free_space = available_space(profile_dir)
+            .map_err(|_| "Não foi possível verificar o espaço livre no disco.".to_string())?;
+        if total_download > 0 && free_space < total_download.saturating_add(MODS_DISK_MARGIN) {
+            return Err("Libere espaço no disco antes de baixar os mods alterados.".into());
+        }
+
+        let mut downloaded_parts = Vec::new();
+        let mut pending_install = Vec::new();
+        let mut downloaded_total = 0u64;
+        let mut uncompressed_total = 0u64;
+        for remote_mod in pending_downloads {
+            let source = google_drive_source_by_id(&remote_mod.file_id)?;
+            let archive_path = download_cache.join(format!("{}.zip.part", remote_mod.sha256));
+            let progress_base = downloaded_total;
+            download_archive_with_progress(
+                &source,
+                remote_mod.archive_size,
+                &archive_path,
+                &cancelled,
+                |completed, _| {
+                    emit_progress(
+                        &app,
+                        "downloading",
+                        progress_base.saturating_add(completed),
+                        total_download,
+                    );
+                },
+            )
+            .await?;
+            downloaded_total = downloaded_total.saturating_add(remote_mod.archive_size);
+
+            let hash_path = archive_path.clone();
+            let actual_hash = tokio::task::spawn_blocking(move || hash_file(&hash_path))
+                .await
+                .map_err(|_| "Não foi possível validar o download de um mod.".to_string())??;
+            if !actual_hash.eq_ignore_ascii_case(&remote_mod.sha256) {
+                let _ = fs::remove_file(&archive_path);
+                return Err(
+                    "O Drive ainda está sincronizando os mods. Aguarde um pouco e tente novamente."
+                        .into(),
+                );
+            }
+
+            let inspect_path = archive_path.clone();
+            let package = tokio::task::spawn_blocking(move || inspect_mod_archive(&inspect_path))
+                .await
+                .map_err(|_| "Não foi possível conferir um ZIP de mod.".to_string())??;
+            if package.mods.len() != 1
+                || !package.mods[0]
+                    .folder_name
+                    .eq_ignore_ascii_case(&remote_mod.folder_name)
+            {
+                return Err(format!(
+                    "O ZIP de {} não corresponde ao manifesto da pasta.",
+                    remote_mod.folder_name
+                ));
+            }
+            uncompressed_total = uncompressed_total
+                .checked_add(package.total_uncompressed_size)
+                .ok_or_else(|| {
+                    "O tamanho extraído dos mods excede o limite suportado.".to_string()
+                })?;
+            let summary = package.mods.into_iter().next().unwrap();
+            summaries.insert(remote_mod.folder_name.to_ascii_lowercase(), summary.clone());
+            pending_install.push((archive_path.clone(), summary));
+            downloaded_parts.push(archive_path);
+        }
+
         if cancelled.load(Ordering::Acquire) {
             return Err("Instalação de mods cancelada.".into());
         }
-
-        let package = inspect_mod_archive(&archive_path)?;
-        if package.mods.is_empty() {
-            let package_manifest_saved =
-                write_package_manifest(&app, &package.mods, source_revision).is_ok();
-            let (active_mods_updated, active_mod_count, active_mods_error) =
-                activate_package_mods(&settings, &mods_dir, &package.mods);
-            emit_progress(&app, "complete", 0, 0);
-            return Ok(InstallModsResult {
-                mods: package.mods,
-                package_manifest_saved,
-                active_mods_updated,
-                active_mod_count,
-                active_mods_error,
-            });
-        }
-
-        ensure_directory(&mods_dir, "Não foi possível acessar a pasta de mods.")?;
         let free_space = available_space(profile_dir)
             .map_err(|_| "Não foi possível verificar o espaço livre no disco.".to_string())?;
-        let required_space = package
-            .total_uncompressed_size
-            .saturating_add(MODS_DISK_MARGIN);
-        if free_space < required_space {
-            let gigabytes = required_space.div_ceil(1_000_000_000);
+        if uncompressed_total > 0
+            && free_space < uncompressed_total.saturating_add(MODS_DISK_MARGIN)
+        {
+            let gigabytes = uncompressed_total
+                .saturating_add(MODS_DISK_MARGIN)
+                .div_ceil(1_000_000_000);
             return Err(format!(
                 "Libere aproximadamente {gigabytes} GB no disco e tente novamente."
             ));
         }
 
-        fs::create_dir(&staging)
-            .map_err(|_| "Não foi possível preparar a instalação dos mods.".to_string())?;
+        let mods = remote
+            .mods
+            .iter()
+            .map(|item| {
+                summaries
+                    .get(&item.folder_name.to_ascii_lowercase())
+                    .cloned()
+                    .or_else(|| {
+                        previous_summaries
+                            .get(&item.folder_name.to_ascii_lowercase())
+                            .cloned()
+                    })
+                    .ok_or_else(|| {
+                        format!("Não foi possível identificar o mod {}.", item.folder_name)
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
-        let app_for_extract = app.clone();
-        let archive_for_extract = archive_path.clone();
-        let staging_for_extract = staging.clone();
-        let mods_for_extract = package.mods.clone();
-        let cancelled_for_extract = cancelled.clone();
-        let extraction = tokio::task::spawn_blocking(move || {
-            extract_mod_archive(
-                &archive_for_extract,
-                &staging_for_extract,
-                &mods_for_extract,
-                &cancelled_for_extract,
-                |completed, total| emit_progress(&app_for_extract, "extracting", completed, total),
-            )
-        })
-        .await
-        .map_err(|_| "A extração dos mods foi interrompida inesperadamente.".to_string())?;
+        if !pending_install.is_empty() {
+            ensure_directory(&mods_dir, "Não foi possível acessar a pasta de mods.")?;
+            fs::create_dir(&staging)
+                .map_err(|_| "Não foi possível preparar a instalação dos mods.".to_string())?;
+            let staging_for_extract = staging.clone();
+            let install_for_extract = pending_install.clone();
+            let cancelled_for_extract = cancelled.clone();
+            let app_for_extract = app.clone();
+            let extraction_total = uncompressed_total.max(1);
+            let extraction = tokio::task::spawn_blocking(move || {
+                let mut completed_base = 0u64;
+                for (archive, summary) in &install_for_extract {
+                    if cancelled_for_extract.load(Ordering::Acquire) {
+                        return Err("Instalação de mods cancelada.".to_string());
+                    }
+                    let package = inspect_mod_archive(archive)?;
+                    extract_mod_archive(
+                        archive,
+                        &staging_for_extract,
+                        std::slice::from_ref(summary),
+                        &cancelled_for_extract,
+                        |completed, _| {
+                            emit_progress(
+                                &app_for_extract,
+                                "extracting",
+                                completed_base.saturating_add(completed),
+                                extraction_total,
+                            );
+                        },
+                    )?;
+                    completed_base = completed_base.saturating_add(package.total_uncompressed_size);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| "A extração dos mods foi interrompida inesperadamente.".to_string())?;
+            extraction?;
 
-        extraction?;
-        if cancelled.load(Ordering::Acquire) {
-            return Err("Instalação de mods cancelada.".into());
+            let changed_mods = pending_install
+                .iter()
+                .map(|(_, summary)| summary.clone())
+                .collect::<Vec<_>>();
+            install_staged_mods(
+                &staging,
+                &mods_dir,
+                &backup,
+                &changed_mods,
+                |completed, total| emit_progress(&app, "installing", completed, total),
+            )?;
         }
 
-        install_staged_mods(
-            &staging,
-            &mods_dir,
-            &backup,
-            &package.mods,
-            |completed, total| emit_progress(&app, "installing", completed, total),
-        )?;
-        let package_manifest_saved =
-            write_package_manifest(&app, &package.mods, source_revision).is_ok();
-        let (active_mods_updated, active_mod_count, active_mods_error) =
-            activate_package_mods(&settings, &mods_dir, &package.mods);
-        emit_progress(
+        let archive_hashes = remote
+            .mods
+            .iter()
+            .map(|item| (item.folder_name.to_ascii_lowercase(), item.sha256.clone()))
+            .collect();
+        let package_manifest_saved = write_package_manifest(
             &app,
-            "complete",
-            package.mods.len() as u64,
-            package.mods.len() as u64,
-        );
-        Ok(InstallModsResult {
-            mods: package.mods,
-            package_manifest_saved,
-            active_mods_updated,
-            active_mod_count,
-            active_mods_error,
-        })
+            &mods,
+            Some(remote.fingerprint.clone()),
+            archive_hashes,
+        )
+        .is_ok();
+        let (active_mods_updated, active_mod_count, active_mods_error) =
+            activate_package_mods(&settings, &mods_dir, &mods);
+        emit_progress(&app, "complete", mods.len() as u64, mods.len() as u64);
+        Ok((
+            InstallModsResult {
+                mods,
+                package_manifest_saved,
+                active_mods_updated,
+                active_mod_count,
+                active_mods_error,
+            },
+            downloaded_parts,
+        ))
     }
     .await;
 
-    let _ = fs::remove_file(&archive_path);
     if staging.exists() {
         let _ = fs::remove_dir_all(&staging);
     }
-    result
+    match result {
+        Ok((install_result, downloaded_parts)) => {
+            for archive in downloaded_parts {
+                let _ = fs::remove_file(archive);
+            }
+            Ok(install_result)
+        }
+        Err(error) => Err(error),
+    }
 }
 
-async fn download_mods_archive<F>(
-    source: &GoogleDriveSource,
-    download_dir: &Path,
-    archive_path: &Path,
-    cancelled: &AtomicBool,
-    mut on_progress: F,
-) -> Result<Option<String>, String>
-where
-    F: FnMut(u64, u64),
-{
-    let client = Client::builder()
-        .user_agent("ProjectZomboidLauncher/1.0")
-        .connect_timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|_| "Não foi possível iniciar o download dos mods.".to_string())?;
-
-    let response = google_drive_get(&client, source, None).await?;
-
-    if !response.status().is_success() {
-        return Err(
-            "O Google Drive não conseguiu entregar os mods. Tente novamente mais tarde.".into(),
-        );
+async fn fetch_remote_mods_manifest(app: &AppHandle) -> Result<RemoteModsManifest, String> {
+    let api_key = option_env!("GOOGLE_DRIVE_API_KEY")
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| {
+            "Esta versão não tem uma chave da API do Google Drive configurada.".to_string()
+        })?;
+    let folder_id = mods_drive_folder_id(app)?;
+    let files = list_public_drive_folder(&folder_id, api_key).await?;
+    let manifests = files
+        .iter()
+        .filter(|file| {
+            file.name == "manifest.json" && file.mime_type != "application/vnd.google-apps.folder"
+        })
+        .collect::<Vec<_>>();
+    let manifest_file = match manifests.as_slice() {
+        [manifest] => *manifest,
+        [] => {
+            return Err(
+                "O manifesto ainda não foi sincronizado para a pasta pública do Drive.".into(),
+            );
+        }
+        _ => return Err("Há mais de um manifest.json na pasta pública do Drive.".into()),
+    };
+    let manifest_size = manifest_file
+        .size
+        .as_deref()
+        .and_then(|size| size.parse::<u64>().ok())
+        .ok_or_else(|| "O Drive não informou o tamanho do manifesto.".to_string())?;
+    if manifest_size == 0 || manifest_size > MAX_REMOTE_MANIFEST_SIZE {
+        return Err("O manifesto do Drive está vazio ou é grande demais.".into());
     }
-    if is_html_response(&response) {
+
+    let source = google_drive_source_by_id(&manifest_file.id)?;
+    let client = drive_client()?;
+    let response = google_drive_get(&client, &source, None).await?;
+    if !response.status().is_success() || is_html_response(&response) {
+        return Err("Não foi possível baixar o manifesto da pasta pública do Drive.".into());
+    }
+    let bytes = read_limited_response(
+        response,
+        MAX_REMOTE_MANIFEST_SIZE,
+        "Não foi possível ler o manifesto da pasta pública do Drive.",
+    )
+    .await?;
+    if bytes.is_empty()
+        || bytes.len() as u64 != manifest_size
+        || bytes.len() as u64 > MAX_REMOTE_MANIFEST_SIZE
+    {
         return Err(
-            "O Google Drive não liberou o arquivo. Verifique o acesso pelo link e tente novamente."
+            "O manifesto do Drive ainda está sendo sincronizado. Tente novamente em instantes."
                 .into(),
         );
     }
-
-    let total = if response.status() == StatusCode::PARTIAL_CONTENT {
-        let content_range = response
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| "O Google Drive enviou um download inválido.".to_string())?;
-        let (start, total) = parse_content_range(content_range)
-            .ok_or_else(|| "O Google Drive enviou um download inválido.".to_string())?;
-        if start != 0 {
-            return Err("O Google Drive enviou um download incompleto.".into());
-        }
-        total
-    } else {
-        response.content_length().unwrap_or(0)
-    };
-    let source_revision = package_revision(&response, total, &source.file_id);
-
-    if total > 0 {
-        let free_space = available_space(download_dir)
-            .map_err(|_| "Não foi possível verificar o espaço livre no disco.".to_string())?;
-        if free_space < total.saturating_add(MODS_DISK_MARGIN) {
-            return Err("Libere espaço no disco antes de baixar os mods.".into());
-        }
+    let fingerprint = sha256_hex(&bytes);
+    let manifest: DistributionManifest = serde_json::from_slice(&bytes)
+        .map_err(|_| "O manifesto da pasta pública do Drive é inválido.".to_string())?;
+    if manifest.version != 1 {
+        return Err("A versão do manifesto da pasta pública não é compatível.".into());
     }
 
-    let mut file = AsyncOpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(archive_path)
-        .await
-        .map_err(|_| "Não foi possível preparar o download dos mods.".to_string())?;
-
-    let mut completed = 0u64;
-    let mut last_update = Instant::now();
-    let mut stream = response.bytes_stream();
-    loop {
-        let next_chunk = tokio::select! {
-            chunk = stream.next() => chunk,
-            _ = tokio::time::sleep(Duration::from_millis(150)) => {
-                if cancelled.load(Ordering::Acquire) {
-                    file.flush().await.ok();
-                    return Err("Instalação de mods cancelada.".into());
-                }
-                continue;
+    let mut folders = HashSet::new();
+    let mut names = HashSet::new();
+    let mut mods = Vec::with_capacity(manifest.mods.len());
+    for item in manifest.mods {
+        let folder_key = item.folder_name.to_ascii_lowercase();
+        let archive_key = item.archive_file.to_ascii_lowercase();
+        if !is_safe_mod_folder_name(&item.folder_name)
+            || !is_safe_distribution_file_name(&item.archive_file)
+            || !item
+                .archive_file
+                .eq_ignore_ascii_case(&format!("{}.zip", item.folder_name))
+            || !is_sha256_hex(&item.sha256)
+            || item.archive_size == 0
+            || !folders.insert(folder_key)
+            || !names.insert(archive_key)
+        {
+            return Err("O manifesto contém nomes ou hashes de mods inválidos.".into());
+        }
+        let matches = files
+            .iter()
+            .filter(|file| {
+                file.name == item.archive_file
+                    && file.mime_type != "application/vnd.google-apps.folder"
+            })
+            .collect::<Vec<_>>();
+        let file = match matches.as_slice() {
+            [file] => *file,
+            [] => {
+                return Err(format!(
+                    "O ZIP de {} ainda não chegou ao Drive. Tente novamente em instantes.",
+                    item.folder_name
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "Há arquivos duplicados para o mod {} na pasta do Drive.",
+                    item.folder_name
+                ));
             }
         };
-        let Some(chunk) = next_chunk else {
-            break;
-        };
-        if cancelled.load(Ordering::Acquire) {
-            file.flush().await.ok();
-            return Err("Instalação de mods cancelada.".into());
+        let remote_size = file
+            .size
+            .as_deref()
+            .and_then(|size| size.parse::<u64>().ok())
+            .ok_or_else(|| {
+                format!(
+                    "O Drive não informou o tamanho do ZIP de {}.",
+                    item.folder_name
+                )
+            })?;
+        if remote_size != item.archive_size {
+            return Err(format!(
+                "O ZIP de {} ainda está sendo sincronizado. Tente novamente em instantes.",
+                item.folder_name
+            ));
         }
-        let chunk = chunk
-            .map_err(|_| "O download dos mods foi interrompido. Tente novamente.".to_string())?;
-        file.write_all(&chunk)
-            .await
-            .map_err(|_| "Não foi possível gravar o pacote de mods no disco.".to_string())?;
-        completed = completed.saturating_add(chunk.len() as u64);
-        if last_update.elapsed() >= Duration::from_millis(180) {
-            on_progress(completed, total);
-            last_update = Instant::now();
-        }
+        mods.push(RemoteModArchive {
+            folder_name: item.folder_name,
+            archive_size: item.archive_size,
+            sha256: item.sha256,
+            id: item.id,
+            name: item.name,
+            file_id: file.id.clone(),
+        });
     }
-    file.flush()
-        .await
-        .map_err(|_| "Não foi possível concluir o download dos mods.".to_string())?;
+    Ok(RemoteModsManifest { fingerprint, mods })
+}
 
-    if completed == 0 || (total > 0 && completed != total) {
-        return Err("O pacote de mods está incompleto. Tente novamente.".into());
+async fn list_public_drive_folder(
+    folder_id: &str,
+    api_key: &str,
+) -> Result<Vec<DriveFile>, String> {
+    let client = drive_client()?;
+    let query = format!("'{folder_id}' in parents and trashed = false");
+    let mut files = Vec::new();
+    let mut page_token: Option<String> = None;
+    let mut seen_page_tokens = HashSet::new();
+    loop {
+        let mut request = client
+            .get("https://www.googleapis.com/drive/v3/files")
+            .query(&[
+                ("q", query.as_str()),
+                ("fields", "nextPageToken,files(id,name,mimeType,size)"),
+                ("pageSize", "1000"),
+            ])
+            .header("x-goog-api-key", api_key);
+        if let Some(token) = &page_token {
+            request = request.query(&[("pageToken", token.as_str())]);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| "Não foi possível acessar a pasta pública do Google Drive.".to_string())?;
+        if !response.status().is_success() {
+            return Err("Não foi possível listar a pasta pública. Confira o compartilhamento e a chave da API do Drive.".into());
+        }
+        let bytes = read_limited_response(
+            response,
+            MAX_DRIVE_LIST_RESPONSE_SIZE,
+            "O Google Drive retornou uma lista incompleta ou grande demais.",
+        )
+        .await?;
+        let page: DriveFileList = serde_json::from_slice(&bytes)
+            .map_err(|_| "O Google Drive retornou uma lista inválida.".to_string())?;
+        files.extend(page.files);
+        if files.len() > MAX_REMOTE_DRIVE_FILES {
+            return Err("A pasta do Drive contém itens demais para processar.".into());
+        }
+        page_token = page.next_page_token;
+        if page_token
+            .as_ref()
+            .is_some_and(|token| !seen_page_tokens.insert(token.clone()))
+        {
+            return Err("O Google Drive retornou uma paginação inválida.".into());
+        }
+        if page_token.is_none() {
+            break;
+        }
     }
-    on_progress(completed, total.max(completed));
-    Ok(source_revision)
+    Ok(files)
+}
+
+async fn read_limited_response(
+    response: Response,
+    max_size: u64,
+    error_message: &str,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > max_size)
+    {
+        return Err(error_message.into());
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| error_message.to_string())?;
+        if bytes.len().saturating_add(chunk.len()) as u64 > max_size {
+            return Err(error_message.into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn drive_client() -> Result<Client, String> {
+    Client::builder()
+        .user_agent("ProjectZomboidLauncher/1.0")
+        .connect_timeout(Duration::from_secs(25))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| "Não foi possível iniciar a conexão com o Google Drive.".to_string())
+}
+
+fn is_safe_distribution_file_name(name: &str) -> bool {
+    Path::new(name).components().count() == 1
+        && Path::new(name).file_name().and_then(|part| part.to_str()) == Some(name)
+        && name.to_ascii_lowercase().ends_with(".zip")
+        && !name.chars().any(|character| character.is_control())
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn hash_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        File::open(path).map_err(|_| "Não foi possível validar o ZIP baixado.".to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 1024 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|_| "Não foi possível validar o ZIP baixado.".to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn inspect_mod_archive(path: &Path) -> Result<ModPackage, String> {
@@ -2765,12 +3147,33 @@ async fn download_archive(
     archive_path: &Path,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
+    download_archive_with_progress(
+        source,
+        expected_size,
+        archive_path,
+        cancelled,
+        |completed, total| emit_progress(app, "downloading", completed, total),
+    )
+    .await
+}
+
+async fn download_archive_with_progress<F>(
+    source: &GoogleDriveSource,
+    expected_size: u64,
+    archive_path: &Path,
+    cancelled: &AtomicBool,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, u64),
+{
     let mut offset = fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
     if offset > expected_size {
         let _ = fs::remove_file(archive_path);
         offset = 0;
     }
     if offset == expected_size {
+        on_progress(expected_size, expected_size);
         return Ok(());
     }
 
@@ -2843,7 +3246,7 @@ async fn download_archive(
         .map_err(|_| "Não foi possível gravar o ZIP no disco escolhido.".to_string())?;
 
     let mut completed = offset;
-    emit_progress(app, "downloading", completed, expected_size);
+    on_progress(completed, expected_size);
     let mut last_update = Instant::now();
     let mut stream = response.bytes_stream();
     loop {
@@ -2872,7 +3275,7 @@ async fn download_archive(
             .map_err(|_| "Não foi possível gravar o ZIP no disco escolhido.".to_string())?;
         completed = completed.saturating_add(chunk.len() as u64);
         if last_update.elapsed() >= Duration::from_millis(180) {
-            emit_progress(app, "downloading", completed, expected_size);
+            on_progress(completed, expected_size);
             last_update = Instant::now();
         }
     }
@@ -2887,87 +3290,8 @@ async fn download_archive(
         return Err("O download ainda não terminou. Tente novamente para continuar.".into());
     }
 
-    emit_progress(app, "downloading", expected_size, expected_size);
+    on_progress(expected_size, expected_size);
     Ok(())
-}
-
-async fn fetch_remote_mods_revision(app: &AppHandle) -> Result<RemoteModsRevision, String> {
-    let source = mods_archive_source(app)?;
-    let client = Client::builder()
-        .user_agent("ProjectZomboidLauncher/1.0")
-        .connect_timeout(Duration::from_secs(25))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| "Não foi possível iniciar a verificação do pacote.".to_string())?;
-
-    let response = google_drive_get(&client, &source, Some("bytes=0-0")).await?;
-
-    if !response.status().is_success() || is_html_response(&response) {
-        return Err("Não foi possível verificar a versão do pacote no Google Drive.".into());
-    }
-
-    let total = if response.status() == StatusCode::PARTIAL_CONTENT {
-        let content_range = response
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| "O Google Drive enviou uma resposta inválida.".to_string())?;
-        let (start, total) = parse_content_range(content_range)
-            .ok_or_else(|| "O Google Drive enviou uma resposta inválida.".to_string())?;
-        if start != 0 {
-            return Err("O Google Drive enviou uma resposta incompleta.".into());
-        }
-        total
-    } else {
-        response.content_length().unwrap_or(0)
-    };
-
-    if total == 0 {
-        return Err("O Google Drive não informou o tamanho do pacote.".into());
-    }
-
-    let fingerprint = package_revision(&response, total, &source.file_id)
-        .ok_or_else(|| "O Google Drive não informou a versão do pacote.".to_string())?;
-    Ok(RemoteModsRevision {
-        fingerprint,
-        modified_at: package_modified_time(&response),
-    })
-}
-
-fn package_revision(response: &Response, total: u64, file_id: &str) -> Option<String> {
-    let etag = response
-        .headers()
-        .get(ETAG)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty());
-    let modified = response
-        .headers()
-        .get(LAST_MODIFIED)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty());
-
-    let revision = match (etag, modified) {
-        (Some(etag), _) => Some(format!("etag:{etag};size:{total}")),
-        (None, Some(modified)) => Some(format!("modified:{modified};size:{total}")),
-        (None, None) => None,
-    }?;
-    if file_id == MODS_DRIVE_FILE_ID {
-        Some(revision)
-    } else {
-        Some(format!("source:{file_id};{revision}"))
-    }
-}
-
-fn package_modified_time(response: &Response) -> Option<SystemTime> {
-    let modified = response
-        .headers()
-        .get(LAST_MODIFIED)
-        .and_then(|value| value.to_str().ok())?;
-    let timestamp = DateTime::parse_from_rfc2822(modified).ok()?.timestamp();
-    if timestamp < 0 {
-        return None;
-    }
-    UNIX_EPOCH.checked_add(Duration::from_secs(timestamp as u64))
 }
 
 fn is_html_response(response: &Response) -> bool {
@@ -3298,7 +3622,7 @@ pub fn run() {
             set_mods_dir,
             set_launch_script,
             set_game_archive_url,
-            set_mods_archive_url,
+            set_mods_folder_url,
             get_installed_mods,
             activate_mod_preset,
             check_mods_package_update,
@@ -3352,25 +3676,12 @@ mod tests {
     }
 
     #[test]
-    fn drive_confirmation_accepts_the_mod_archive_id() {
-        let html = r#"
-            <form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
-              <input type="hidden" name="id" value="1KVsZY6cptJLHyqXIQ7H8JGavmionZknl">
-              <input type="hidden" name="confirm" value="mods-confirm-token">
-            </form>
-        "#;
-
-        let url = parse_confirmation_url(html, MODS_DRIVE_FILE_ID).unwrap();
-        let query = url
-            .query_pairs()
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect::<std::collections::HashMap<_, _>>();
-
+    fn mods_drive_folder_url_parses_folder_identity() {
         assert_eq!(
-            query.get("id").map(String::as_str),
-            Some(MODS_DRIVE_FILE_ID)
+            google_drive_folder_id(MODS_DRIVE_FOLDER_URL).unwrap(),
+            MODS_DRIVE_FOLDER_ID
         );
-        assert!(parse_confirmation_url(html, DRIVE_FILE_ID).is_err());
+        assert!(google_drive_folder_id(DRIVE_DOWNLOAD_URL).is_err());
     }
 
     #[test]

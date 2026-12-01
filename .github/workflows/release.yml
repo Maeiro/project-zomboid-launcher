@@ -32,10 +32,20 @@ jobs:
 
       - run: npm ci
 
+      - name: Validate Google Drive API key
+        shell: pwsh
+        env:
+          GOOGLE_DRIVE_API_KEY: ${{ secrets.GOOGLE_DRIVE_API_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GOOGLE_DRIVE_API_KEY)) {
+            throw "Configure the GOOGLE_DRIVE_API_KEY repository secret before publishing a release."
+          }
+
       - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          GOOGLE_DRIVE_API_KEY: ${{ secrets.GOOGLE_DRIVE_API_KEY }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: Project Zomboid Launcher ${{ github.ref_name }}

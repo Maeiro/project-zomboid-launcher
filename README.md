@@ -37,9 +37,9 @@ Open **Configurações** (Settings) to change:
 - The mods folder.
 - The `.exe`, `.cmd`, or `.bat` file used to start the game.
 - The Google Drive link for the game archive.
-- The Google Drive link for the mod package.
+- The public Google Drive folder containing `manifest.json` and one ZIP per mod.
 
-The configured startup file runs from its own folder. Drive links must point to files shared with launcher users.
+The configured startup file runs from its own folder. The game link must point to a file shared with launcher users, and the mod link must point to a public folder.
 
 ## Build from source
 
@@ -54,14 +54,18 @@ From the repository root, run:
 
 ```powershell
 npm ci
+$env:GOOGLE_DRIVE_API_KEY = "your-restricted-drive-api-key"
 npm run tauri dev
 ```
 
 To create a release build:
 
 ```powershell
+$env:GOOGLE_DRIVE_API_KEY = "your-restricted-drive-api-key"
 npm run tauri build
 ```
+
+The launcher uses the Google Drive API to list files in the public mod folder. Restrict the key to the Google Drive API and set suitable quotas. GitHub releases also require the repository secret `GOOGLE_DRIVE_API_KEY`; the release workflow fails if it is missing.
 
 The NSIS installer is written to `src-tauri/target/release/bundle/nsis`. Tauri uses Microsoft Edge WebView2; the installer can download its bootstrapper when needed.
 

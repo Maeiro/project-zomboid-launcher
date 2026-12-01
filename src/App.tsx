@@ -34,8 +34,8 @@ type LauncherSettings = {
   customLaunchScript: boolean;
   gameArchiveUrl: string;
   customGameArchiveUrl: boolean;
-  modsArchiveUrl: string;
-  customModsArchiveUrl: boolean;
+  modsFolderUrl: string;
+  customModsFolderUrl: boolean;
   autoActivatePackageMods: boolean;
   appendPackageMods: boolean;
   closeLauncherOnGameStart: boolean;
@@ -195,8 +195,8 @@ function App() {
           customLaunchScript: false,
           gameArchiveUrl: "https://drive.google.com/file/d/preview-game-package/view",
           customGameArchiveUrl: false,
-          modsArchiveUrl: "https://drive.google.com/file/d/preview-mods-package/view",
-          customModsArchiveUrl: false,
+          modsFolderUrl: "https://drive.google.com/drive/folders/1pAIjDbIxr7i2kjouTanhicFdZmQ6DqIC",
+          customModsFolderUrl: false,
           autoActivatePackageMods: true,
           appendPackageMods: false,
           closeLauncherOnGameStart: false,
@@ -706,11 +706,11 @@ function App() {
   async function saveArchiveSource(kind: "game" | "mods", url: string | null) {
     setSettingsBusy(true);
     try {
-      const command = kind === "game" ? "set_game_archive_url" : "set_mods_archive_url";
-      const argument = kind === "game" ? "gameArchiveUrl" : "modsArchiveUrl";
+      const command = kind === "game" ? "set_game_archive_url" : "set_mods_folder_url";
+      const argument = kind === "game" ? "gameArchiveUrl" : "modsFolderUrl";
       const settings = await invoke<LauncherSettings>(command, { [argument]: url });
       setLauncherSettings(settings);
-      setMessage(kind === "game" ? "Link do pacote do jogo salvo." : "Link do pacote de mods salvo.");
+      setMessage(kind === "game" ? "Link do pacote do jogo salvo." : "Link da pasta de mods salvo.");
       setMessageType("success");
       if (kind === "mods") void checkPackageVersion();
     } catch (error) {
@@ -1218,8 +1218,8 @@ function App() {
             onUseDefaultLaunchScript={useDefaultLaunchScript}
             onSaveGameArchiveUrl={(url) => saveArchiveSource("game", url)}
             onResetGameArchiveUrl={() => saveArchiveSource("game", null)}
-            onSaveModsArchiveUrl={(url) => saveArchiveSource("mods", url)}
-            onResetModsArchiveUrl={() => saveArchiveSource("mods", null)}
+            onSaveModsFolderUrl={(url) => saveArchiveSource("mods", url)}
+            onResetModsFolderUrl={() => saveArchiveSource("mods", null)}
           />
         ) : (
         <section
@@ -1470,8 +1470,8 @@ type SettingsPageProps = {
   onUseDefaultLaunchScript: () => void;
   onSaveGameArchiveUrl: (url: string) => Promise<void>;
   onResetGameArchiveUrl: () => Promise<void>;
-  onSaveModsArchiveUrl: (url: string) => Promise<void>;
-  onResetModsArchiveUrl: () => Promise<void>;
+  onSaveModsFolderUrl: (url: string) => Promise<void>;
+  onResetModsFolderUrl: () => Promise<void>;
 };
 
 function SettingsPage({
@@ -1496,13 +1496,13 @@ function SettingsPage({
   onUseDefaultLaunchScript,
   onSaveGameArchiveUrl,
   onResetGameArchiveUrl,
-  onSaveModsArchiveUrl,
-  onResetModsArchiveUrl,
+  onSaveModsFolderUrl,
+  onResetModsFolderUrl,
 }: SettingsPageProps) {
   const t = (source: string, values?: TranslationValues) => translate(language, source, values);
   const controlsDisabled = disabled || !settings;
   const [gameArchiveUrl, setGameArchiveUrl] = useState(settings?.gameArchiveUrl ?? "");
-  const [modsArchiveUrl, setModsArchiveUrl] = useState(settings?.modsArchiveUrl ?? "");
+  const [modsFolderUrl, setModsFolderUrl] = useState(settings?.modsFolderUrl ?? "");
   const [pendingMoveParent, setPendingMoveParent] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState(false);
   const [destinationDialogError, setDestinationDialogError] = useState("");
@@ -1516,8 +1516,8 @@ function SettingsPage({
   }, [settings?.gameArchiveUrl]);
 
   useEffect(() => {
-    setModsArchiveUrl(settings?.modsArchiveUrl ?? "");
-  }, [settings?.modsArchiveUrl]);
+    setModsFolderUrl(settings?.modsFolderUrl ?? "");
+  }, [settings?.modsFolderUrl]);
 
   async function chooseInstallationMoveDestination() {
     setDestinationDialogError("");
@@ -1788,33 +1788,33 @@ function SettingsPage({
       <div className="settings-source">
         <div className="settings-source-heading">
           <div>
-            <h2>{t("Link do pacote de mods")}</h2>
-            <p>{t("Link compartilhável do Google Drive usado para baixar e verificar atualizações dos mods.")}</p>
+            <h2>{t("Pasta de distribuição de mods")}</h2>
+            <p>{t("Pasta pública do Google Drive que contém o manifesto e um ZIP para cada mod.")}</p>
           </div>
-          <span className="settings-badge">{t(settings?.customModsArchiveUrl ? "Personalizado" : "Padrão")}</span>
+          <span className="settings-badge">{t(settings?.customModsFolderUrl ? "Personalizado" : "Padrão")}</span>
         </div>
         <form className="settings-source-control" onSubmit={(event) => {
           event.preventDefault();
-          void onSaveModsArchiveUrl(modsArchiveUrl);
+          void onSaveModsFolderUrl(modsFolderUrl);
         }}>
           <label className="settings-source-field">
-            <span>{t("Link do Google Drive")}</span>
+            <span>{t("Link da pasta do Google Drive")}</span>
             <input
               type="url"
               required
-              value={modsArchiveUrl}
-              onChange={(event) => setModsArchiveUrl(event.target.value)}
+              value={modsFolderUrl}
+              onChange={(event) => setModsFolderUrl(event.target.value)}
               disabled={controlsDisabled}
-              aria-label={t("Link do Google Drive para o pacote de mods")}
+              aria-label={t("Link da pasta pública do Google Drive para os mods")}
               spellCheck={false}
             />
           </label>
           <div className="settings-source-actions">
-            <button className="folder-button" type="submit" disabled={controlsDisabled || !modsArchiveUrl.trim()}>
+            <button className="folder-button" type="submit" disabled={controlsDisabled || !modsFolderUrl.trim()}>
               {t("Salvar link")}
             </button>
-            {settings?.customModsArchiveUrl && (
-              <button className="settings-reset" type="button" onClick={() => void onResetModsArchiveUrl()} disabled={controlsDisabled}>
+            {settings?.customModsFolderUrl && (
+              <button className="settings-reset" type="button" onClick={() => void onResetModsFolderUrl()} disabled={controlsDisabled}>
                 {t("Restaurar padrão")}
               </button>
             )}
@@ -1823,7 +1823,7 @@ function SettingsPage({
       </div>
 
       <p className="settings-note">{t("Alterar uma pasta não move os arquivos que já estão no local anterior.")}</p>
-      <p className="settings-note">{t("Os links precisam apontar para arquivos do Google Drive compartilhados com acesso para os usuários do launcher.")}</p>
+      <p className="settings-note">{t("Os links precisam apontar para itens públicos do Google Drive compartilhados com acesso para os usuários do launcher.")}</p>
 
     </section>
     {pendingMoveParent && moveDestination && (
@@ -2352,7 +2352,7 @@ function packageVersionDisplay(status: ModPackageUpdateStatus, checking: boolean
       tone: "checking",
       mark: "",
       title: t("Verificando versão do pacote"),
-      description: t("Consultando o ZIP no Google Drive."),
+      description: t("Consultando a lista de mods no Google Drive."),
     };
   }
 
