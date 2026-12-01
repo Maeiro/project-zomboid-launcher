@@ -54,6 +54,8 @@ struct Settings {
     #[serde(default)]
     mods_dir: Option<String>,
     #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
     launch_script: Option<String>,
     #[serde(default)]
     game_archive_url: Option<String>,
@@ -72,6 +74,7 @@ struct LauncherStatus {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LauncherSettingsSnapshot {
+    language: String,
     mods_dir: String,
     custom_mods_dir: bool,
     launch_script: String,
@@ -209,6 +212,12 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
     });
 
     Ok(LauncherSettingsSnapshot {
+        language: settings
+            .language
+            .as_deref()
+            .filter(|language| matches!(*language, "en" | "pt-BR"))
+            .unwrap_or("en")
+            .to_string(),
         mods_dir: user_mods_dir(&app)?.to_string_lossy().into_owned(),
         custom_mods_dir: settings.mods_dir.is_some(),
         launch_script,
@@ -224,6 +233,21 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
             .unwrap_or_else(|| MODS_DRIVE_DOWNLOAD_URL.to_string()),
         custom_mods_archive_url: settings.mods_archive_url.is_some(),
     })
+}
+
+#[tauri::command]
+fn set_launcher_language(
+    app: AppHandle,
+    language: String,
+) -> Result<LauncherSettingsSnapshot, String> {
+    if !matches!(language.as_str(), "en" | "pt-BR") {
+        return Err("Selecione um idioma compatível.".into());
+    }
+
+    let mut settings = read_settings(&app)?;
+    settings.language = Some(language);
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
 }
 
 #[tauri::command]
@@ -2369,6 +2393,7 @@ pub fn run() {
             get_status,
             get_mods_path,
             get_launcher_settings,
+            set_launcher_language,
             set_mods_dir,
             set_launch_script,
             set_game_archive_url,

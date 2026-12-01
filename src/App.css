@@ -486,8 +486,12 @@ button:focus-visible {
 .settings-source-control { display: flex; align-items: flex-end; gap: 10px; }
 .settings-source-field { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 5px; color: #a6b0a9; font-size: 9px; }
 .settings-source-field input { width: 100%; min-width: 0; min-height: 34px; padding: 0 9px; border: 1px solid #39433e; background: #0f1412; color: #e0e4de; font: inherit; font-size: 10px; }
+.settings-source-field select { width: 100%; min-width: 0; min-height: 34px; padding: 0 9px; border: 1px solid #39433e; background: #0f1412; color: #e0e4de; font: inherit; font-size: 10px; }
 .settings-source-field input:focus { border-color: #788b7d; outline: 1px solid #788b7d; }
+.settings-source-field select:focus { border-color: #788b7d; outline: 1px solid #788b7d; }
 .settings-source-field input:disabled { opacity: 0.6; }
+.settings-source-field select:disabled { opacity: 0.6; }
+.language-setting .settings-source-field { max-width: 240px; }
 .settings-source-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; }
 .settings-source-actions .folder-button { min-height: 34px; white-space: nowrap; }
 

@@ -39,5 +39,5 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: Project Zomboid Launcher ${{ github.ref_name }}
-          releaseBody: Atualização do Project Zomboid Launcher.
+          releaseBody: Project Zomboid Launcher update.
           uploadUpdaterJson: true

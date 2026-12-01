@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { check, type Update as TauriUpdate } from "@tauri-apps/plugin-updater";
+import { translate, type Language, type TranslationValues } from "./i18n";
 import heroImage from "./assets/pz-hero.webp";
 import logoImage from "./assets/pz-logo.png";
 import "./App.css";
@@ -14,6 +15,7 @@ type LauncherStatus = {
 };
 
 type LauncherSettings = {
+  language: Language;
   modsDir: string;
   customModsDir: boolean;
   launchScript: string;
@@ -100,11 +102,11 @@ const previewMods: InstalledModsSnapshot = {
   ],
 };
 
-function formatFileSize(bytes: number) {
+function formatFileSize(bytes: number, language: Language) {
   const gigabyte = 1_000_000_000;
   const value = bytes >= gigabyte ? bytes / gigabyte : bytes / 1_000_000;
   const unit = bytes >= gigabyte ? "GB" : "MB";
-  return value.toFixed(1).replace(".", ",") + " " + unit;
+  return value.toLocaleString(language, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + " " + unit;
 }
 
 function progressPercent(progress: InstallProgress | null) {
@@ -119,6 +121,8 @@ function App() {
   const launchPreview = preview === "launching" || preview === "ready";
   const modsPreview = preview === "mods";
   const previewMode = launchPreview || modsPreview;
+  const [language, setLanguage] = useState<Language>("en");
+  const t = (source: string, values?: TranslationValues) => translate(language, source, values);
   const [status, setStatus] = useState<LauncherStatus | null>(
     previewMode
       ? {
@@ -134,6 +138,7 @@ function App() {
   const [launcherSettings, setLauncherSettings] = useState<LauncherSettings | null>(
     previewMode
       ? {
+          language: "en",
           modsDir: "C:\\Users\\Usuario\\Zomboid\\mods",
           customModsDir: false,
           launchScript: "C:\\Users\\Usuario\\Games\\ProjectZomboid\\Start-PZ-NoSteam.cmd",
@@ -272,6 +277,10 @@ function App() {
   }
 
   useEffect(() => {
+    document.documentElement.lang = language;
+  }, [language]);
+
+  useEffect(() => {
     if (previewMode) return;
 
     let unlisten: (() => void) | undefined;
@@ -291,6 +300,7 @@ function App() {
     invoke<LauncherSettings>("get_launcher_settings")
       .then((settings) => {
         setLauncherSettings(settings);
+        setLanguage(settings.language);
         setModsPath(settings.modsDir);
       })
       .catch(() => setLauncherSettings(null));
@@ -303,13 +313,31 @@ function App() {
     };
   }, [previewMode]);
 
+  async function saveLanguage(nextLanguage: Language) {
+    const previousLanguage = language;
+    setLanguage(nextLanguage);
+    setSettingsBusy(true);
+    try {
+      const settings = await invoke<LauncherSettings>("set_launcher_language", {
+        language: nextLanguage,
+      });
+      setLauncherSettings(settings);
+    } catch (error) {
+      setLanguage(previousLanguage);
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
   async function chooseFolder() {
     setSettingsBusy(true);
     try {
       const selected = await open({
         directory: true,
         multiple: false,
-        title: "Escolha a pasta do jogo",
+        title: t("Escolha a pasta do jogo"),
       });
       if (!selected || Array.isArray(selected)) return;
       const next = await invoke<LauncherStatus>("set_install_dir", {
@@ -333,7 +361,7 @@ function App() {
       const selected = await open({
         directory: true,
         multiple: false,
-        title: "Escolha a pasta para instalar os mods",
+        title: t("Escolha a pasta para instalar os mods"),
       });
       if (!selected || Array.isArray(selected)) return;
 
@@ -374,8 +402,8 @@ function App() {
       const selected = await open({
         directory: false,
         multiple: false,
-        title: "Escolha o script para iniciar o jogo",
-        filters: [{ name: "Scripts do Windows", extensions: ["cmd", "bat"] }],
+        title: t("Escolha o script para iniciar o jogo"),
+        filters: [{ name: t("Scripts do Windows"), extensions: ["cmd", "bat"] }],
       });
       if (!selected || Array.isArray(selected)) return;
 
@@ -585,40 +613,42 @@ function App() {
   const busy = operation !== null;
   const appUpdating = appUpdateState === "installing" || appUpdateState === "restarting";
   const appUpdateLabel = appUpdateState === "checking"
-    ? "Verificando atualizações..."
+    ? t("Verificando atualizações...")
     : appUpdateState === "available"
       ? import.meta.env.DEV
-        ? `Versão ${availableAppUpdate?.version} disponível`
-        : `Atualizar para ${availableAppUpdate?.version}`
+        ? t("Versão {version} disponível", { version: availableAppUpdate?.version ?? "" })
+        : t("Atualizar para {version}", { version: availableAppUpdate?.version ?? "" })
       : appUpdateState === "installing"
         ? appUpdateProgress === null
-          ? "Baixando atualização..."
+          ? t("Baixando atualização...")
           : appUpdateProgress >= 100
-            ? "Instalando atualização..."
-            : `Baixando atualização · ${appUpdateProgress}%`
+            ? t("Instalando atualização...")
+            : t("Baixando atualização · {percent}%", { percent: appUpdateProgress })
         : appUpdateState === "restarting"
-          ? "Reiniciando launcher..."
+          ? t("Reiniciando launcher...")
           : appUpdateState === "error"
-            ? "Tentar novamente"
-            : "Launcher atualizado";
+            ? t("Tentar novamente")
+            : t("Launcher atualizado");
   const appUpdateTitle = appUpdateError
-    ? `Falha na atualização: ${appUpdateError}`
+    ? t("Falha na atualização: {error}", { error: t(appUpdateError) })
     : appUpdateState === "available"
       ? import.meta.env.DEV
-        ? "Há uma versão nova. Instale-a pelo launcher compilado; versões de desenvolvimento não são atualizadas."
-        : availableAppUpdate?.body ?? `Versão ${availableAppUpdate?.version} disponível.`
+        ? t("Há uma versão nova. Instale-a pelo launcher compilado; versões de desenvolvimento não são atualizadas.")
+        : availableAppUpdate?.body
+          ? t(availableAppUpdate.body)
+          : t("Versão {version} disponível.", { version: availableAppUpdate?.version ?? "" })
       : appUpdateState === "current"
-        ? "O launcher está atualizado. Clique para verificar novamente."
-        : "Verificando atualizações do launcher no GitHub.";
+        ? t("O launcher está atualizado. Clique para verificar novamente.")
+        : t("Verificando atualizações do launcher no GitHub.");
   const percent = progressPercent(progress);
-  const progressTitle = progress?.stage === "installing"
+  const progressTitle = t(progress?.stage === "installing"
     ? "Atualizando a pasta de mods"
     : progress?.stage === "removing"
       ? "Removendo mods selecionados"
     : progress?.stage === "extracting"
       ? operation === "mods" ? "Extraindo mods" : "Preparando os arquivos"
-      : operation === "mods" ? "Baixando mods" : "Baixando o pacote";
-  const homePackageVersion = packageVersionDisplay(packageVersion, checkingPackageVersion);
+      : operation === "mods" ? "Baixando mods" : "Baixando o pacote");
+  const homePackageVersion = packageVersionDisplay(packageVersion, checkingPackageVersion, language);
   const buttonLabel = launching
     ? "Iniciando o jogo..."
     : checkingPackageVersion && page === "game" && status?.installed
@@ -648,7 +678,7 @@ function App() {
           <span className="launcher-label">LAUNCHER</span>
         </div>
         <div className="topbar-actions">
-          <nav className="section-tabs" role="tablist" aria-label="Seções do launcher">
+          <nav className="section-tabs" role="tablist" aria-label={t("Seções do launcher")}>
             <button
               className={"section-tab " + (page === "game" ? "active" : "")}
               type="button"
@@ -660,7 +690,7 @@ function App() {
               }}
               disabled={busy || launching || appUpdating || settingsBusy}
             >
-              Jogo
+              {t("Jogo")}
             </button>
             <button
               className={"section-tab " + (page === "mods" ? "active" : "")}
@@ -679,7 +709,7 @@ function App() {
               }}
               disabled={busy || launching || appUpdating || settingsBusy}
             >
-              Mods
+              {t("Mods")}
             </button>
             <button
               className={"section-tab " + (page === "settings" ? "active" : "")}
@@ -692,7 +722,7 @@ function App() {
               }}
               disabled={busy || launching || appUpdating || settingsBusy}
             >
-              Configurações
+              {t("Configurações")}
             </button>
           </nav>
           <button
@@ -721,6 +751,7 @@ function App() {
         <img className="scene-backdrop" src={heroImage} alt="" aria-hidden="true" />
         {page === "mods" ? (
           <ModsLibrary
+            language={language}
             modsPath={modsPath}
             snapshot={modsLibrary}
             loading={modsLoading}
@@ -749,6 +780,8 @@ function App() {
           />
         ) : page === "settings" ? (
           <SettingsPage
+            language={language}
+            onLanguageChange={saveLanguage}
             installDir={status?.installDir ?? null}
             settings={launcherSettings}
             disabled={busy || launching || appUpdating || settingsBusy || previewMode}
@@ -767,12 +800,12 @@ function App() {
         ) : (
         <section
           className="launch-panel"
-          aria-label="Project Zomboid"
+          aria-label={t("Project Zomboid")}
         >
           <div className="launch-status">
             <span className={"state-dot " + (status?.installed ? "ready" : "")} />
             <h1 className="panel-title">
-              {status?.installed ? "Pronto para jogar" : "Instale o jogo"}
+              {status?.installed ? t("Pronto para jogar") : t("Instale o jogo")}
             </h1>
           </div>
           <div className="folder-row">
@@ -783,17 +816,17 @@ function App() {
               </svg>
             </div>
             <div className="folder-copy">
-              <span>Pasta do jogo</span>
-              <strong title={status?.installDir}>{status?.installDir ?? "Carregando..."}</strong>
+              <span>{t("Pasta do jogo")}</span>
+              <strong title={status?.installDir}>{status?.installDir ?? t("Carregando...")}</strong>
             </div>
             <button
               className="folder-button"
               type="button"
               onClick={chooseFolder}
               disabled={busy || launching || appUpdating || settingsBusy || previewMode}
-              aria-label="Escolher pasta do jogo"
+              aria-label={t("Escolher pasta do jogo")}
             >
-              Alterar
+              {t("Alterar")}
             </button>
           </div>
 
@@ -808,7 +841,7 @@ function App() {
             <span className="package-version-copy">
               <strong>{homePackageVersion.title}</strong>
               <small>{homePackageVersion.description}</small>
-              <small className="home-mods-caution">Feche o jogo antes de atualizar.</small>
+              <small className="home-mods-caution">{t("Feche o jogo antes de atualizar.")}</small>
             </span>
             <button
               className="home-mods-update-button"
@@ -817,7 +850,7 @@ function App() {
               disabled={!modsPath || checkingPackageVersion || busy || appUpdating || previewMode}
               aria-busy={operation === "mods"}
             >
-              <span>{operation === "mods" ? "Atualizando..." : "Atualizar mods"}</span>
+              <span>{operation === "mods" ? t("Atualizando...") : t("Atualizar mods")}</span>
               {operation === "mods" ? <span className="button-spinner small" aria-hidden="true" /> : <DownloadIcon />}
             </button>
           </div>
@@ -834,7 +867,7 @@ function App() {
                 aria-valuenow={percent}
                 aria-valuemin={0}
                 aria-valuemax={100}
-                aria-valuetext={progress.total > 0 ? `${percent}%` : "Calculando tamanho"}
+                aria-valuetext={progress.total > 0 ? `${percent}%` : t("Calculando tamanho")}
                 aria-label={progressTitle}
               >
                 <span style={{ width: percent + "%" }} />
@@ -842,15 +875,19 @@ function App() {
               <div className="progress-meta">
                 {progress.stage === "installing" || progress.stage === "removing" ? (
                   <span>
-                    {progress.completed} de {progress.total} mods {progress.stage === "removing" ? "removidos" : "atualizados"}
+                    {t("{completed} de {total} mods {action}", {
+                      completed: progress.completed,
+                      total: progress.total,
+                      action: t(progress.stage === "removing" ? "removidos" : "atualizados"),
+                    })}
                   </span>
                 ) : (
                   <>
                     <span>
-                      {formatFileSize(progress.completed)}{" "}
-                      {progress.stage === "extracting" ? "extraídos" : "baixados"}
+                      {formatFileSize(progress.completed, language)}{" "}
+                      {t(progress.stage === "extracting" ? "extraídos" : "baixados")}
                     </span>
-                    <span>{progress.total > 0 ? formatFileSize(progress.total) : ""}</span>
+                    <span>{progress.total > 0 ? formatFileSize(progress.total, language) : ""}</span>
                   </>
                 )}
               </div>
@@ -860,7 +897,7 @@ function App() {
           {message && (
             <div className={"message " + messageType} role={messageType === "error" ? "alert" : "status"}>
               <span className="message-mark">{messageType === "success" ? "✓" : "!"}</span>
-              <span>{message}</span>
+              <span>{t(message)}</span>
             </div>
           )}
 
@@ -872,7 +909,7 @@ function App() {
               disabled={!status || busy || launching || checkingPackageVersion || appUpdating || previewMode}
               aria-busy={busy || launching || checkingPackageVersion || appUpdating}
             >
-              <span aria-live="polite">{buttonLabel}</span>
+              <span aria-live="polite">{t(buttonLabel)}</span>
               {launching || operation === "mods" || (checkingPackageVersion && page === "game" && status?.installed) ? (
                 <span className="button-spinner" aria-hidden="true" />
               ) : (
@@ -893,16 +930,16 @@ function App() {
               disabled={cancelling || appUpdating || progress?.stage === "installing"}
               >
                 {progress?.stage === "installing"
-                  ? "Finalizando..."
+                  ? t("Finalizando...")
                   : cancelling
-                    ? "Cancelando..."
-                    : "Cancelar"}
+                    ? t("Cancelando...")
+                    : t("Cancelar")}
               </button>
             )}
           </div>
 
           {!status?.installed && !busy && (
-            <p className="storage-note">O espaço livre é verificado antes da instalação.</p>
+            <p className="storage-note">{t("O espaço livre é verificado antes da instalação.")}</p>
           )}
         </section>
         )}
@@ -915,20 +952,20 @@ function App() {
             aria-modal="true"
             aria-labelledby="outdated-package-title"
           >
-            <span className="mods-eyebrow">ATUALIZAÇÃO RECOMENDADA</span>
-            <h2 id="outdated-package-title">Há uma versão nova dos mods</h2>
+            <span className="mods-eyebrow">{t("ATUALIZAÇÃO RECOMENDADA")}</span>
+            <h2 id="outdated-package-title">{t("Há uma versão nova dos mods")}</h2>
             <p>
-              O pacote instalado está desatualizado. Recomendamos atualizar os mods antes de jogar para evitar problemas de compatibilidade.
+              {t("O pacote instalado está desatualizado. Recomendamos atualizar os mods antes de jogar para evitar problemas de compatibilidade.")}
             </p>
             <div className="modal-actions">
               <button className="folder-button" type="button" onClick={() => setShowOutdatedModsPrompt(false)}>
-                Voltar
+                {t("Voltar")}
               </button>
               <button className="folder-button play-outdated-button" type="button" onClick={launchWithoutUpdatingMods}>
-                Jogar assim mesmo
+                {t("Jogar assim mesmo")}
               </button>
               <button className="primary-button update-before-play-button" type="button" onClick={updateModsBeforeLaunch}>
-                Atualizar mods
+                {t("Atualizar mods")}
                 <DownloadIcon />
               </button>
             </div>
@@ -940,6 +977,8 @@ function App() {
 }
 
 type SettingsPageProps = {
+  language: Language;
+  onLanguageChange: (language: Language) => void;
   installDir: string | null;
   settings: LauncherSettings | null;
   disabled: boolean;
@@ -957,6 +996,8 @@ type SettingsPageProps = {
 };
 
 function SettingsPage({
+  language,
+  onLanguageChange,
   installDir,
   settings,
   disabled,
@@ -972,6 +1013,7 @@ function SettingsPage({
   onSaveModsArchiveUrl,
   onResetModsArchiveUrl,
 }: SettingsPageProps) {
+  const t = (source: string, values?: TranslationValues) => translate(language, source, values);
   const controlsDisabled = disabled || !settings;
   const [gameArchiveUrl, setGameArchiveUrl] = useState(settings?.gameArchiveUrl ?? "");
   const [modsArchiveUrl, setModsArchiveUrl] = useState(settings?.modsArchiveUrl ?? "");
@@ -987,23 +1029,44 @@ function SettingsPage({
   return (
     <section className="settings-panel" aria-labelledby="settings-title">
       <header className="settings-heading">
-        <span className="mods-eyebrow">PREFERÊNCIAS DO LAUNCHER</span>
-        <h1 id="settings-title">Configurações</h1>
-        <p>Escolha onde os arquivos ficam e como o jogo será iniciado.</p>
+        <span className="mods-eyebrow">{t("PREFERÊNCIAS DO LAUNCHER")}</span>
+        <h1 id="settings-title">{t("Configurações")}</h1>
+        <p>{t("Escolha onde os arquivos ficam e como o jogo será iniciado.")}</p>
       </header>
+
+      <div className="settings-source language-setting">
+        <div className="settings-source-heading">
+          <div>
+            <h2>{t("Idioma da interface")}</h2>
+            <p>{t("Escolha o idioma usado em toda a interface do launcher.")}</p>
+          </div>
+        </div>
+        <label className="settings-source-field">
+          <span>{t("Idioma")}</span>
+          <select
+            value={language}
+            onChange={(event) => void onLanguageChange(event.target.value as Language)}
+            disabled={controlsDisabled}
+            aria-label={t("Idioma da interface")}
+          >
+            <option value="en">English</option>
+            <option value="pt-BR">Português (Brasil)</option>
+          </select>
+        </label>
+      </div>
 
       <div className="settings-row">
         <span className="settings-icon" aria-hidden="true"><FolderIcon /></span>
         <div className="settings-copy">
           <div className="settings-title-row">
-            <h2>Arquivos do jogo</h2>
-            <span className="settings-badge">Instalação</span>
+            <h2>{t("Arquivos do jogo")}</h2>
+            <span className="settings-badge">{t("Instalação")}</span>
           </div>
-          <p>O jogo, o download e os arquivos temporários usam a unidade desta pasta.</p>
-          <strong title={installDir ?? undefined}>{installDir ?? "Carregando pasta do jogo…"}</strong>
+          <p>{t("O jogo, o download e os arquivos temporários usam a unidade desta pasta.")}</p>
+          <strong title={installDir ?? undefined}>{installDir ?? t("Carregando pasta do jogo…")}</strong>
         </div>
         <button className="folder-button settings-action" type="button" onClick={onChooseGameFolder} disabled={controlsDisabled}>
-          Alterar pasta
+          {t("Alterar pasta")}
         </button>
       </div>
 
@@ -1011,19 +1074,19 @@ function SettingsPage({
         <span className="settings-icon" aria-hidden="true"><FolderIcon /></span>
         <div className="settings-copy">
           <div className="settings-title-row">
-            <h2>Mods</h2>
-            <span className="settings-badge">{settings?.customModsDir ? "Pasta personalizada" : "Pasta do perfil"}</span>
+            <h2>{t("Mods")}</h2>
+            <span className="settings-badge">{t(settings?.customModsDir ? "Pasta personalizada" : "Pasta do perfil")}</span>
           </div>
-          <p>O pacote de mods e os arquivos temporários usam a unidade desta pasta.</p>
-          <strong title={settings?.modsDir}>{settings?.modsDir ?? "Carregando configurações…"}</strong>
+          <p>{t("O pacote de mods e os arquivos temporários usam a unidade desta pasta.")}</p>
+          <strong title={settings?.modsDir}>{settings?.modsDir ?? t("Carregando configurações…")}</strong>
         </div>
         <div className="settings-actions">
           <button className="folder-button settings-action" type="button" onClick={onChooseModsFolder} disabled={controlsDisabled}>
-            Alterar pasta
+            {t("Alterar pasta")}
           </button>
           {settings?.customModsDir && (
             <button className="settings-reset" type="button" onClick={onUseDefaultModsFolder} disabled={controlsDisabled}>
-              Usar padrão
+              {t("Usar padrão")}
             </button>
           )}
         </div>
@@ -1033,19 +1096,19 @@ function SettingsPage({
         <span className="settings-icon" aria-hidden="true"><ScriptIcon /></span>
         <div className="settings-copy">
           <div className="settings-title-row">
-            <h2>Inicialização do jogo</h2>
-            <span className="settings-badge">{settings?.customLaunchScript ? "Script personalizado" : "Padrão do jogo"}</span>
+            <h2>{t("Inicialização do jogo")}</h2>
+            <span className="settings-badge">{t(settings?.customLaunchScript ? "Script personalizado" : "Padrão do jogo")}</span>
           </div>
-          <p>Selecione um script .cmd ou .bat. Ele será executado a partir da própria pasta.</p>
-          <strong title={settings?.launchScript}>{settings?.launchScript ?? "Carregando configurações…"}</strong>
+          <p>{t("Selecione um script .cmd ou .bat. Ele será executado a partir da própria pasta.")}</p>
+          <strong title={settings?.launchScript}>{settings?.launchScript ?? t("Carregando configurações…")}</strong>
         </div>
         <div className="settings-actions">
           <button className="folder-button settings-action" type="button" onClick={onChooseLaunchScript} disabled={controlsDisabled}>
-            Escolher script
+            {t("Escolher script")}
           </button>
           {settings?.customLaunchScript && (
             <button className="settings-reset" type="button" onClick={onUseDefaultLaunchScript} disabled={controlsDisabled}>
-              Usar padrão
+              {t("Usar padrão")}
             </button>
           )}
         </div>
@@ -1054,34 +1117,34 @@ function SettingsPage({
       <div className="settings-source">
         <div className="settings-source-heading">
           <div>
-            <h2>Link do pacote do jogo</h2>
-            <p>Link compartilhável do Google Drive usado para baixar o ZIP do jogo.</p>
+            <h2>{t("Link do pacote do jogo")}</h2>
+            <p>{t("Link compartilhável do Google Drive usado para baixar o ZIP do jogo.")}</p>
           </div>
-          <span className="settings-badge">{settings?.customGameArchiveUrl ? "Personalizado" : "Padrão"}</span>
+          <span className="settings-badge">{t(settings?.customGameArchiveUrl ? "Personalizado" : "Padrão")}</span>
         </div>
         <form className="settings-source-control" onSubmit={(event) => {
           event.preventDefault();
           void onSaveGameArchiveUrl(gameArchiveUrl);
         }}>
           <label className="settings-source-field">
-            <span>Link do Google Drive</span>
+            <span>{t("Link do Google Drive")}</span>
             <input
               type="url"
               required
               value={gameArchiveUrl}
               onChange={(event) => setGameArchiveUrl(event.target.value)}
               disabled={controlsDisabled}
-              aria-label="Link do Google Drive para o pacote do jogo"
+              aria-label={t("Link do Google Drive para o pacote do jogo")}
               spellCheck={false}
             />
           </label>
           <div className="settings-source-actions">
             <button className="folder-button" type="submit" disabled={controlsDisabled || !gameArchiveUrl.trim()}>
-              Salvar link
+              {t("Salvar link")}
             </button>
             {settings?.customGameArchiveUrl && (
               <button className="settings-reset" type="button" onClick={() => void onResetGameArchiveUrl()} disabled={controlsDisabled}>
-                Restaurar padrão
+                {t("Restaurar padrão")}
               </button>
             )}
           </div>
@@ -1091,47 +1154,47 @@ function SettingsPage({
       <div className="settings-source">
         <div className="settings-source-heading">
           <div>
-            <h2>Link do pacote de mods</h2>
-            <p>Link compartilhável do Google Drive usado para baixar e verificar atualizações dos mods.</p>
+            <h2>{t("Link do pacote de mods")}</h2>
+            <p>{t("Link compartilhável do Google Drive usado para baixar e verificar atualizações dos mods.")}</p>
           </div>
-          <span className="settings-badge">{settings?.customModsArchiveUrl ? "Personalizado" : "Padrão"}</span>
+          <span className="settings-badge">{t(settings?.customModsArchiveUrl ? "Personalizado" : "Padrão")}</span>
         </div>
         <form className="settings-source-control" onSubmit={(event) => {
           event.preventDefault();
           void onSaveModsArchiveUrl(modsArchiveUrl);
         }}>
           <label className="settings-source-field">
-            <span>Link do Google Drive</span>
+            <span>{t("Link do Google Drive")}</span>
             <input
               type="url"
               required
               value={modsArchiveUrl}
               onChange={(event) => setModsArchiveUrl(event.target.value)}
               disabled={controlsDisabled}
-              aria-label="Link do Google Drive para o pacote de mods"
+              aria-label={t("Link do Google Drive para o pacote de mods")}
               spellCheck={false}
             />
           </label>
           <div className="settings-source-actions">
             <button className="folder-button" type="submit" disabled={controlsDisabled || !modsArchiveUrl.trim()}>
-              Salvar link
+              {t("Salvar link")}
             </button>
             {settings?.customModsArchiveUrl && (
               <button className="settings-reset" type="button" onClick={() => void onResetModsArchiveUrl()} disabled={controlsDisabled}>
-                Restaurar padrão
+                {t("Restaurar padrão")}
               </button>
             )}
           </div>
         </form>
       </div>
 
-      <p className="settings-note">Alterar uma pasta não move os arquivos que já estão no local anterior.</p>
-      <p className="settings-note">Os links precisam apontar para arquivos do Google Drive compartilhados com acesso para os usuários do launcher.</p>
+      <p className="settings-note">{t("Alterar uma pasta não move os arquivos que já estão no local anterior.")}</p>
+      <p className="settings-note">{t("Os links precisam apontar para arquivos do Google Drive compartilhados com acesso para os usuários do launcher.")}</p>
 
       {message && (
         <div className={"message " + messageType} role={messageType === "error" ? "alert" : "status"}>
           <span className="message-mark">{messageType === "success" ? "✓" : "!"}</span>
-          <span>{message}</span>
+          <span>{t(message)}</span>
         </div>
       )}
     </section>
@@ -1148,6 +1211,7 @@ function ScriptIcon() {
 }
 
 type ModsLibraryProps = {
+  language: Language;
   modsPath: string | null;
   snapshot: InstalledModsSnapshot | null;
   loading: boolean;
@@ -1171,6 +1235,7 @@ type ModsLibraryProps = {
 };
 
 function ModsLibrary({
+  language,
   modsPath,
   snapshot,
   loading,
@@ -1192,6 +1257,7 @@ function ModsLibrary({
   onCancel,
   onRemove,
 }: ModsLibraryProps) {
+  const t = (source: string, values?: TranslationValues) => translate(language, source, values);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ModFilter>("all");
   const [selectedFolders, setSelectedFolders] = useState<string[]>([]);
@@ -1214,7 +1280,7 @@ function ModsLibrary({
   const allVisibleSelected = filteredMods.length > 0
     && selectedVisibleCount === filteredMods.length;
   const selectedMods = mods.filter((mod) => selectedFolders.includes(mod.folderName));
-  const versionDisplay = packageVersionDisplay(packageVersion, checkingPackageVersion);
+  const versionDisplay = packageVersionDisplay(packageVersion, checkingPackageVersion, language);
 
   useEffect(() => {
     if (visibleSelectionRef.current) {
@@ -1262,26 +1328,28 @@ function ModsLibrary({
   }
 
   return (
-    <section className="mods-library" aria-label="Biblioteca de mods instalados">
+    <section className="mods-library" aria-label={t("Biblioteca de mods instalados")}>
       <div className="mods-heading">
         <div>
-          <span className="mods-eyebrow">PASTA DO PERFIL</span>
-          <h1>Mods instalados</h1>
+          <span className="mods-eyebrow">{t("PASTA DO PERFIL")}</span>
+          <h1>{t("Mods instalados")}</h1>
           <span className="mods-count">
-            {loading ? "Lendo a pasta de mods…" : `${mods.length} ${mods.length === 1 ? "mod instalado" : "mods instalados"}`}
+            {loading
+              ? t("Lendo a pasta de mods…")
+              : t(mods.length === 1 ? "{count} mod instalado" : "{count} mods instalados", { count: mods.length })}
           </span>
         </div>
         <button className="folder-button refresh-mods" type="button" onClick={onRefresh} disabled={loading || checkingPackageVersion || busy || appUpdating || previewMode}>
           {loading ? <span className="button-spinner small" aria-hidden="true" /> : <RefreshIcon />}
-          Atualizar lista
+          {t("Atualizar lista")}
         </button>
       </div>
 
       <div className="mods-path-row">
         <div className="folder-icon" aria-hidden="true"><FolderIcon /></div>
         <div className="folder-copy">
-          <span>Pasta de mods</span>
-          <strong title={modsPath ?? undefined}>{modsPath ?? "Carregando caminho…"}</strong>
+          <span>{t("Pasta de mods")}</span>
+          <strong title={modsPath ?? undefined}>{modsPath ?? t("Carregando caminho…")}</strong>
         </div>
       </div>
 
@@ -1302,11 +1370,11 @@ function ModsLibrary({
                 onClick={onCheckPackageVersion}
                 disabled={checkingPackageVersion || busy || appUpdating || previewMode}
               >
-                Verificar
+                {t("Verificar")}
               </button>
             )}
           </div>
-          <p>Atualize todos os mods do pacote. Os que saírem dele continuam instalados até você removê-los aqui.</p>
+          <p>{t("Atualize todos os mods do pacote. Os que saírem dele continuam instalados até você removê-los aqui.")}</p>
         </div>
         <div className="actions">
           <button
@@ -1316,12 +1384,12 @@ function ModsLibrary({
             disabled={!modsPath || checkingPackageVersion || busy || appUpdating || previewMode}
             aria-busy={operation === "mods"}
           >
-            <span>{operation === "mods" ? "Atualizando mods..." : "Instalar / atualizar pacote"}</span>
+            <span>{operation === "mods" ? t("Atualizando mods...") : t("Instalar / atualizar pacote")}</span>
             {operation === "mods" ? <span className="button-spinner" aria-hidden="true" /> : <DownloadIcon />}
           </button>
           {busy && operation !== "remove" && (
             <button className="cancel-button" type="button" onClick={onCancel} disabled={operation === "game" || progress?.stage === "installing"}>
-              {cancellingLabel(operation, progress, cancelling)}
+              {t(cancellingLabel(operation, progress, cancelling))}
             </button>
           )}
         </div>
@@ -1338,11 +1406,15 @@ function ModsLibrary({
           </div>
           <div className="progress-meta">
             {progress.stage === "installing" || progress.stage === "removing" ? (
-              <span>{progress.completed} de {progress.total} mods {progress.stage === "removing" ? "removidos" : "atualizados"}</span>
+              <span>{t("{completed} de {total} mods {action}", {
+                completed: progress.completed,
+                total: progress.total,
+                action: t(progress.stage === "removing" ? "removidos" : "atualizados"),
+              })}</span>
             ) : (
               <>
-                <span>{formatFileSize(progress.completed)} {progress.stage === "extracting" ? "extraídos" : "baixados"}</span>
-                <span>{progress.total > 0 ? formatFileSize(progress.total) : ""}</span>
+                <span>{formatFileSize(progress.completed, language)} {t(progress.stage === "extracting" ? "extraídos" : "baixados")}</span>
+                <span>{progress.total > 0 ? formatFileSize(progress.total, language) : ""}</span>
               </>
             )}
           </div>
@@ -1352,27 +1424,29 @@ function ModsLibrary({
       {message && (
         <div className={`message ${messageType}`} role={messageType === "error" ? "alert" : "status"}>
           <span className="message-mark">{messageType === "success" ? "✓" : "!"}</span>
-          <span>{message}</span>
+          <span>{t(message)}</span>
         </div>
       )}
 
       <div className="mods-controls">
         <div className="mod-search">
           <SearchIcon />
-          <input aria-label="Buscar mods instalados" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Buscar por nome, ID ou pasta" />
-          {query && <button type="button" onClick={() => setQuery("")} aria-label="Limpar busca"><CloseIcon /></button>}
+          <input aria-label={t("Buscar mods instalados")} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("Buscar por nome, ID ou pasta")} />
+          {query && <button type="button" onClick={() => setQuery("")} aria-label={t("Limpar busca")}><CloseIcon /></button>}
         </div>
-        <select value={filter} onChange={(event) => setFilter(event.target.value as ModFilter)} aria-label="Filtrar mods instalados">
-          <option value="all">Todos os mods</option>
-          <option value="package" disabled={!snapshot?.packageKnown}>No último pacote</option>
-          <option value="outside" disabled={!snapshot?.packageKnown}>Fora do último pacote</option>
+        <select value={filter} onChange={(event) => setFilter(event.target.value as ModFilter)} aria-label={t("Filtrar mods instalados")}>
+          <option value="all">{t("Todos os mods")}</option>
+          <option value="package" disabled={!snapshot?.packageKnown}>{t("No último pacote")}</option>
+          <option value="outside" disabled={!snapshot?.packageKnown}>{t("Fora do último pacote")}</option>
         </select>
         <span className="mods-result-count">
-          {filteredMods.length} {filteredMods.length === 1 ? "resultado" : "resultados"}
-          {snapshot?.packageKnown ? ` · ${selectedFolders.length} selecionados` : " · sincronize o pacote para filtrar por inclusão"}
+          {t(filteredMods.length === 1 ? "{count} resultado" : "{count} resultados", { count: filteredMods.length })}
+          {snapshot?.packageKnown
+            ? ` · ${t("{count} selecionados", { count: selectedFolders.length })}`
+            : ` · ${t("sincronize o pacote para filtrar por inclusão")}`}
         </span>
         <button className="remove-selected-button" type="button" onClick={() => setPendingRemoval(selectedMods)} disabled={!selectedMods.length || busy || appUpdating || previewMode}>
-          <TrashIcon /> Remover selecionados
+          <TrashIcon /> {t("Remover selecionados")}
         </button>
       </div>
 
@@ -1385,22 +1459,22 @@ function ModsLibrary({
               checked={allVisibleSelected}
               onChange={toggleVisibleSelection}
               disabled={busy || appUpdating || previewMode || filteredMods.length === 0}
-              aria-label="Selecionar todos os mods visíveis"
-              title="Selecionar todos os mods visíveis"
+              aria-label={t("Selecionar todos os mods visíveis")}
+              title={t("Selecionar todos os mods visíveis")}
             />
             <span />
-            <span>Mod</span>
+            <span>{t("Mod")}</span>
             <span>Builds</span>
-            <span>Pacote</span>
+            <span>{t("Pacote")}</span>
           </div>
         )}
         {loading ? (
-          <div className="mods-empty"><span className="button-spinner" aria-hidden="true" /><strong>Carregando mods instalados…</strong></div>
+          <div className="mods-empty"><span className="button-spinner" aria-hidden="true" /><strong>{t("Carregando mods instalados…")}</strong></div>
         ) : filteredMods.length === 0 ? (
           <div className="mods-empty">
             <FolderIcon />
-            <strong>{mods.length ? "Nenhum mod corresponde ao filtro" : "Nenhum mod encontrado nesta pasta"}</strong>
-            <span>Instale mods pelo pacote ou confira a pasta indicada acima.</span>
+            <strong>{t(mods.length ? "Nenhum mod corresponde ao filtro" : "Nenhum mod encontrado nesta pasta")}</strong>
+            <span>{t("Instale mods pelo pacote ou confira a pasta indicada acima.")}</span>
           </div>
         ) : filteredMods.map((mod) => (
           <label className={`installed-mod-card ${selectedFolders.includes(mod.folderName) ? "selected" : ""}`} key={mod.folderName}>
@@ -1409,7 +1483,7 @@ function ModsLibrary({
               checked={selectedFolders.includes(mod.folderName)}
               onChange={() => toggleModSelection(mod.folderName)}
               disabled={busy || appUpdating || previewMode}
-              aria-label={`Selecionar ${mod.name}`}
+              aria-label={t("Selecionar {name}", { name: mod.name })}
             />
             <InstalledModThumbnail mod={mod} previewMode={previewMode} />
             <span className="installed-mod-copy">
@@ -1417,32 +1491,32 @@ function ModsLibrary({
               <small title={`${mod.id} · ${mod.folderName}`}>{mod.id} · {mod.folderName}{mod.version ? ` · v${mod.version}` : ""}</small>
             </span>
             <span className="build-list">
-              {mod.supportedBuilds.length ? mod.supportedBuilds.map((build) => `B${build}`).join(" · ") : "Não indicado"}
+              {mod.supportedBuilds.length ? mod.supportedBuilds.map((build) => `B${build}`).join(" · ") : t("Não indicado")}
             </span>
             <span className={`package-badge ${snapshot?.packageKnown ? mod.inLastPackage ? "in-package" : "outside-package" : "unknown-package"}`}>
-              {snapshot?.packageKnown ? mod.inLastPackage ? "No pacote" : "Fora do pacote" : "Sem sincronização"}
+              {snapshot?.packageKnown ? mod.inLastPackage ? t("No pacote") : t("Fora do pacote") : t("Sem sincronização")}
             </span>
           </label>
         ))}
       </div>
 
-      <p className="mods-footnote">Feche o jogo antes de atualizar ou remover mods. A remoção não altera os presets salvos no jogo.</p>
+      <p className="mods-footnote">{t("Feche o jogo antes de atualizar ou remover mods. A remoção não altera os presets salvos no jogo.")}</p>
 
       {pendingRemoval && (
         <div className="modal-backdrop">
           <section className="remove-mods-modal" role="dialog" aria-modal="true" aria-labelledby="remove-mods-title">
-            <button className="modal-close" type="button" onClick={() => setPendingRemoval(null)} aria-label="Fechar" disabled={busy || appUpdating}><CloseIcon /></button>
-            <span className="mods-eyebrow">ALTERAÇÃO LOCAL</span>
-            <h2 id="remove-mods-title">Remover mods selecionados?</h2>
-            <p>{pendingRemoval.length} pastas serão apagadas de <strong>Zomboid\mods</strong>. Os presets do jogo não serão alterados.</p>
+            <button className="modal-close" type="button" onClick={() => setPendingRemoval(null)} aria-label={t("Fechar")} disabled={busy || appUpdating}><CloseIcon /></button>
+            <span className="mods-eyebrow">{t("ALTERAÇÃO LOCAL")}</span>
+            <h2 id="remove-mods-title">{t("Remover mods selecionados?")}</h2>
+            <p>{t("{count} pastas serão apagadas de Zomboid\\mods. Os presets do jogo não serão alterados.", { count: pendingRemoval.length })}</p>
             <ul className="removal-list">
               {pendingRemoval.slice(0, 12).map((mod) => <li key={mod.folderName}>{mod.name}</li>)}
-              {pendingRemoval.length > 12 && <li>e mais {pendingRemoval.length - 12} mods</li>}
+              {pendingRemoval.length > 12 && <li>{t("e mais {count} mods", { count: pendingRemoval.length - 12 })}</li>}
             </ul>
             <div className="modal-actions">
-              <button className="folder-button" type="button" onClick={() => setPendingRemoval(null)} disabled={busy || appUpdating}>Voltar</button>
+              <button className="folder-button" type="button" onClick={() => setPendingRemoval(null)} disabled={busy || appUpdating}>{t("Voltar")}</button>
               <button className="remove-confirm-button" type="button" onClick={() => void confirmRemoval()} disabled={busy || appUpdating}>
-                Remover {pendingRemoval.length} {pendingRemoval.length === 1 ? "mod" : "mods"}
+                {t(pendingRemoval.length === 1 ? "Remover {count} mod" : "Remover {count} mods", { count: pendingRemoval.length })}
               </button>
             </div>
           </section>
@@ -1516,13 +1590,14 @@ function cancellingLabel(operation: Operation, progress: InstallProgress | null,
   return "Cancelar";
 }
 
-function packageVersionDisplay(status: ModPackageUpdateStatus, checking: boolean) {
+function packageVersionDisplay(status: ModPackageUpdateStatus, checking: boolean, language: Language) {
+  const t = (source: string) => translate(language, source);
   if (checking) {
     return {
       tone: "checking",
       mark: "",
-      title: "Verificando versão do pacote",
-      description: "Consultando o ZIP no Google Drive.",
+      title: t("Verificando versão do pacote"),
+      description: t("Consultando o ZIP no Google Drive."),
     };
   }
 
@@ -1531,29 +1606,29 @@ function packageVersionDisplay(status: ModPackageUpdateStatus, checking: boolean
       return {
         tone: "current",
         mark: "✓",
-        title: "Pacote atualizado",
-        description: "A cópia instalada corresponde à versão do Drive.",
+        title: t("Pacote atualizado"),
+        description: t("A cópia instalada corresponde à versão do Drive."),
       };
     case "updateAvailable":
       return {
         tone: "outdated",
         mark: "↑",
-        title: "Atualização disponível",
-        description: "O pacote no Drive mudou desde a última instalação.",
+        title: t("Atualização disponível"),
+        description: t("O pacote no Drive mudou desde a última instalação."),
       };
     case "unavailable":
       return {
         tone: "unavailable",
         mark: "!",
-        title: "Não foi possível verificar agora",
-        description: "Confira sua conexão ou tente novamente.",
+        title: t("Não foi possível verificar agora"),
+        description: t("Confira sua conexão ou tente novamente."),
       };
     default:
       return {
         tone: "unknown",
         mark: "i",
-        title: "Versão não registrada",
-        description: "Atualize o pacote uma vez para ativar este aviso.",
+        title: t("Versão não registrada"),
+        description: t("Atualize o pacote uma vez para ativar este aviso."),
       };
   }
 }
