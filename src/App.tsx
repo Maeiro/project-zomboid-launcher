@@ -774,18 +774,21 @@ function App() {
     setProgress({ stage: "downloading", completed: 0, total: 0 });
     try {
       const result = await invoke<InstallModsResult>("install_mods");
-      let message = result.mods.length === 0
-        ? "O pacote está vazio. Os mods que já estão instalados foram mantidos."
-        : `${result.mods.length} mods do pacote foram instalados ou atualizados.`;
+      const messageParts: string[] = [];
+      if (result.mods.length === 0) {
+        messageParts.push(translate(language, "O pacote está vazio. Os mods que já estão instalados foram mantidos."));
+      } else {
+        messageParts.push(translate(language, `${result.mods.length} mods do pacote foram instalados ou atualizados.`));
+      }
       if (result.activeModsUpdated) {
-        message += ` ${translate(language, "Lista ativa atualizada com {count} mods.", { count: result.activeModCount })}`;
+        messageParts.push(translate(language, "Lista ativa atualizada com {count} mods.", { count: result.activeModCount }));
       } else if (result.activeModsError) {
-        message += ` ${translate(language, "Não foi possível ativar os mods automaticamente: {error}", { error: result.activeModsError })}`;
+        messageParts.push(translate(language, "Não foi possível ativar os mods automaticamente: {error}", { error: result.activeModsError }));
       }
       if (!result.packageManifestSaved) {
-        message += " Não foi possível atualizar o filtro do pacote.";
+        messageParts.push(translate(language, "Não foi possível atualizar o filtro do pacote."));
       }
-      setMessage(message);
+      setMessage(messageParts.join(" "));
       setMessageType(!result.packageManifestSaved || Boolean(result.activeModsError) ? "warning" : "success");
       try {
         await refreshMods();
@@ -1980,7 +1983,6 @@ function ModsLibrary({
     <section className="mods-library page-view" aria-label={t("Biblioteca de mods instalados")}>
       <div className="mods-heading">
         <div>
-          <span className="mods-eyebrow">{t("PASTA DO PERFIL")}</span>
           <h1>{t("Mods instalados")}</h1>
           <span className="mods-count">
             {loading
@@ -2013,75 +2015,9 @@ function ModsLibrary({
         </button>
       </div>
 
-      <div className="mods-package-row">
-        <div className="package-row-copy">
-          <div className={`package-version-status ${versionDisplay.tone}`} role="status" aria-live="polite">
-            <span className="package-version-mark" aria-hidden="true">
-              {checkingPackageVersion ? <span className="button-spinner small" /> : versionDisplay.mark}
-            </span>
-            <span className="package-version-copy">
-              <strong>{versionDisplay.title}</strong>
-              <small>{versionDisplay.description}</small>
-            </span>
-          </div>
-          <p>{t("Atualize todos os mods do pacote. Os que saírem dele continuam instalados até você removê-los aqui.")}</p>
-        </div>
-        <div className="actions">
-          {(packageVersion.state !== "unknown" || checkingPackageVersion) && (
-            <button
-              className="check-package-button"
-              type="button"
-              onClick={onCheckPackageVersion}
-              disabled={checkingPackageVersion || busy || appUpdating || previewMode}
-            >
-              {t("Verificar")}
-            </button>
-          )}
-          <button
-            className="primary-button"
-            type="button"
-            onClick={onInstall}
-            disabled={!modsPath || gameRunning || checkingPackageVersion || busy || appUpdating || previewMode}
-            aria-busy={operation === "mods"}
-          >
-            <span>{operation === "mods" ? t("Atualizando mods...") : t("Instalar / atualizar pacote")}</span>
-            {operation === "mods" ? <span className="button-spinner" aria-hidden="true" /> : <DownloadIcon />}
-          </button>
-          {busy && operation !== "remove" && (
-            <button className="cancel-button" type="button" onClick={onCancel} disabled={operation === "game" || progress?.stage === "installing"}>
-              {t(cancellingLabel(operation, progress, cancelling))}
-            </button>
-          )}
-        </div>
-      </div>
-
-      {busy && progress && (
-        <div className="progress-panel">
-          <div className="progress-heading">
-            <span>{progressTitle}</span>
-            <strong>{progress.total > 0 ? `${percent}%` : "..."}</strong>
-          </div>
-          <div className={`progress-track${progress.total <= 0 ? " indeterminate" : ""}`} role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100} aria-label={progressTitle}>
-            <span style={{ transform: progress.total > 0 ? `scaleX(${percent / 100})` : undefined }} />
-          </div>
-          <div className="progress-meta">
-            {progress.stage === "installing" || progress.stage === "removing" ? (
-              <span>{t("{completed} de {total} mods {action}", {
-                completed: progress.completed,
-                total: progress.total,
-                action: t(progress.stage === "removing" ? "removidos" : "atualizados"),
-              })}</span>
-            ) : (
-              <>
-                <span>{formatFileSize(progress.completed, language)} {t(progress.stage === "extracting" ? "extraídos" : "baixados")}</span>
-                <span>{progress.total > 0 ? formatFileSize(progress.total, language) : ""}</span>
-              </>
-            )}
-          </div>
-        </div>
-      )}
-
-      <div className="mods-controls">
+      <div className="mods-workspace">
+        <div className="mods-main-column">
+          <div className="mods-controls">
         <div className="mod-search">
           <SearchIcon />
           <input aria-label={t("Buscar mods instalados")} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("Buscar por nome, ID ou pasta")} />
@@ -2160,6 +2096,78 @@ function ModsLibrary({
           ? "O Project Zomboid está aberto. Feche-o ou encerre-o à força antes de atualizar ou remover mods."
           : "Feche o jogo antes de atualizar ou remover mods. A remoção não altera os presets salvos no jogo.")}
       </p>
+        </div>
+
+        <aside className="mods-side-column" aria-label={t("Atualização do pacote de mods")}>
+          <div className="mods-package-row">
+            <div className="package-row-copy">
+              <div className={`package-version-status ${versionDisplay.tone}`} role="status" aria-live="polite">
+                <span className="package-version-mark" aria-hidden="true">
+                  {checkingPackageVersion ? <span className="button-spinner small" /> : versionDisplay.mark}
+                </span>
+                <span className="package-version-copy">
+                  <strong>{versionDisplay.title}</strong>
+                  <small>{versionDisplay.description}</small>
+                </span>
+              </div>
+              <p>{t("Atualize todos os mods do pacote. Os que saírem dele continuam instalados até você removê-los aqui.")}</p>
+            </div>
+            <div className="actions">
+              {(packageVersion.state !== "unknown" || checkingPackageVersion) && (
+                <button
+                  className="check-package-button"
+                  type="button"
+                  onClick={onCheckPackageVersion}
+                  disabled={checkingPackageVersion || busy || appUpdating || previewMode}
+                >
+                  {t("Verificar")}
+                </button>
+              )}
+              <button
+                className="primary-button"
+                type="button"
+                onClick={onInstall}
+                disabled={!modsPath || gameRunning || checkingPackageVersion || busy || appUpdating || previewMode}
+                aria-busy={operation === "mods"}
+              >
+                <span>{operation === "mods" ? t("Atualizando mods...") : t("Instalar / atualizar pacote")}</span>
+                {operation === "mods" ? <span className="button-spinner" aria-hidden="true" /> : <DownloadIcon />}
+              </button>
+              {busy && operation !== "remove" && (
+                <button className="cancel-button" type="button" onClick={onCancel} disabled={operation === "game" || progress?.stage === "installing"}>
+                  {t(cancellingLabel(operation, progress, cancelling))}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {busy && progress && (
+            <div className="progress-panel">
+              <div className="progress-heading">
+                <span>{progressTitle}</span>
+                <strong>{progress.total > 0 ? `${percent}%` : "..."}</strong>
+              </div>
+              <div className={`progress-track${progress.total <= 0 ? " indeterminate" : ""}`} role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100} aria-label={progressTitle}>
+                <span style={{ transform: progress.total > 0 ? `scaleX(${percent / 100})` : undefined }} />
+              </div>
+              <div className="progress-meta">
+                {progress.stage === "installing" || progress.stage === "removing" ? (
+                  <span>{t("{completed} de {total} mods {action}", {
+                    completed: progress.completed,
+                    total: progress.total,
+                    action: t(progress.stage === "removing" ? "removidos" : "atualizados"),
+                  })}</span>
+                ) : (
+                  <>
+                    <span>{formatFileSize(progress.completed, language)} {t(progress.stage === "extracting" ? "extraídos" : "baixados")}</span>
+                    <span>{progress.total > 0 ? formatFileSize(progress.total, language) : ""}</span>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </aside>
+      </div>
 
       {pendingRemoval && (
         <div className="modal-backdrop">

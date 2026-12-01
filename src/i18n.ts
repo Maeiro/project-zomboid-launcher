@@ -57,6 +57,7 @@ const english: Record<string, string> = {
   "O pacote está vazio. Os mods que já estão instalados foram mantidos.": "The package is empty. Existing installed mods were kept.",
   "{count} mods do pacote foram instalados ou atualizados.": "Installed or updated {count} mods from the package.",
   "Lista ativa atualizada com {count} mods.": "Active mod list updated with {count} mods.",
+  "Não foi possível atualizar o filtro do pacote.": "Could not refresh the package filter.",
   "Não foi possível ativar os mods automaticamente: {error}": "Could not activate mods automatically: {error}",
   "{message} Não foi possível atualizar o filtro do pacote.": "{message} Could not refresh the package filter.",
   "{message} Não foi possível atualizar a biblioteca agora.": "{message} Could not refresh the library right now.",

@@ -779,6 +779,24 @@ button:focus-visible {
   background: rgba(20, 25, 25, 0.96);
 }
 
+.mods-workspace {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(0, 1.65fr) minmax(250px, 0.9fr);
+  gap: 12px;
+}
+
+.mods-main-column,
+.mods-side-column {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .mods-heading,
 .mods-package-row,
 .mods-controls {
@@ -790,7 +808,7 @@ button:focus-visible {
 
 .mods-heading > div { min-width: 0; }
 .mods-eyebrow { color: var(--accent); font-size: calc(9px * var(--font-scale)); font-weight: 700; letter-spacing: 0.12em; }
-.mods-heading h1 { margin: 4px 0 3px; font-size: calc(21px * var(--font-scale)); font-weight: 600; letter-spacing: -0.03em; }
+.mods-heading h1 { margin: 0 0 3px; font-size: calc(21px * var(--font-scale)); font-weight: 600; letter-spacing: -0.03em; }
 .mods-count { color: var(--muted); font-size: calc(11px * var(--font-scale)); }
 .refresh-mods { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
 .refresh-mods svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.6; }
@@ -809,13 +827,15 @@ button:focus-visible {
 .mods-path-row .folder-copy strong { font-size: calc(11px * var(--font-scale)); }
 
 .mods-package-row {
-  align-items: center;
-  padding: 10px 11px;
+  align-items: stretch;
+  flex-direction: column;
+  gap: 14px;
+  padding: 13px;
   border: 1px solid rgba(207, 118, 83, 0.28);
   background: rgba(207, 118, 83, 0.06);
 }
 .package-row-copy { min-width: 0; flex: 1; }
-.mods-package-row p { max-width: 470px; margin: 7px 0 0; color: #c3c9c2; font-size: calc(11px * var(--font-scale)); line-height: 1.45; }
+.mods-package-row p { max-width: none; margin: 7px 0 0; color: #c3c9c2; font-size: calc(11px * var(--font-scale)); line-height: 1.45; }
 .package-version-status { display: flex; min-width: 0; align-items: center; gap: 8px; }
 .home-package-version { padding: 9px 10px; border: 1px solid var(--line); background: #121717; }
 .home-package-version.current { border-color: rgba(131, 167, 123, 0.3); background: rgba(131, 167, 123, 0.05); }
@@ -838,8 +858,9 @@ button:focus-visible {
 .check-package-button { min-height: 40px; flex: 0 0 auto; padding: 0 10px; border: 1px solid #46504a; background: #171d1b; color: #d1d8d1; cursor: pointer; font-size: calc(10px * var(--font-scale)); }
 .check-package-button:hover:not(:disabled) { border-color: #68766d; background: #222a26; }
 .check-package-button:disabled { cursor: default; opacity: 0.55; }
-.mods-package-row .actions { flex: 0 0 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; }
-.mods-package-row .primary-button { min-height: 40px; min-width: 220px; padding: 0 12px; font-size: calc(11px * var(--font-scale)); }
+.mods-package-row .actions { flex: 0 0 auto; flex-direction: column; align-items: stretch; justify-content: flex-start; }
+.mods-package-row .actions > button { width: 100%; }
+.mods-package-row .primary-button { min-height: 40px; min-width: 0; padding: 0 12px; font-size: calc(11px * var(--font-scale)); }
 .mods-package-row .primary-button svg { width: 17px; height: 17px; }
 .mods-package-row .cancel-button { min-height: 40px; }
 
@@ -888,10 +909,11 @@ button:focus-visible {
 .remove-confirm-button:hover:not(:disabled) { background: #38251f; }
 
 .installed-mod-list {
-  min-height: 100px;
+  min-height: 0;
   flex: 1 1 auto;
   overflow: auto;
-  border-top: 1px solid #29312e;
+  border: 1px solid #29312e;
+  background: rgba(14, 18, 17, 0.42);
   scrollbar-color: #49534e #171c1a;
   scrollbar-width: thin;
 }
@@ -1042,6 +1064,7 @@ button:focus-visible {
   }
 
   .mods-library { padding: 14px; }
+  .mods-workspace { grid-template-columns: minmax(0, 1.65fr) minmax(235px, 0.9fr); gap: 10px; }
   .settings-panel { padding: 18px; }
   .settings-row { gap: 9px; padding: 10px; }
   .settings-action { min-width: 94px; padding-right: 8px; padding-left: 8px; }
@@ -1076,6 +1099,11 @@ button:focus-visible {
   .settings-source-actions { justify-content: flex-end; }
 
   .mods-package-row { align-items: stretch; flex-direction: column; }
+  .mods-workspace { display: flex; flex-direction: column; }
+  .mods-library { overflow-y: auto; }
+  .mods-main-column { min-height: 380px; flex: 0 0 auto; }
+  .mods-side-column { flex: 0 0 auto; }
+  .installed-mod-list { min-height: 220px; max-height: 38vh; flex: 1 1 auto; }
   .mods-package-row p { max-width: none; }
   .package-version-status { flex-wrap: wrap; }
   .outdated-package-modal .modal-actions { flex-direction: column-reverse; }
