@@ -270,7 +270,7 @@ fn running_game_processes(install_dir: &Path) -> Result<Vec<GameProcess>, String
     {
         let quoted_install_dir = install_dir.to_string_lossy().replace('\'', "''");
         let script = format!(
-            "$ErrorActionPreference = 'Stop'; $installDir = [System.IO.Path]::GetFullPath('{quoted_install_dir}').TrimEnd([char]'\\'); $processes = @(Get-CimInstance -ClassName Win32_Process | Where-Object {{ $gameName = $_.Name -match '^(ProjectZomboid(?:32|64)?|javaw?)\\.exe$'; $exeMatches = $_.ExecutablePath -and $_.ExecutablePath.StartsWith($installDir + '\\', [StringComparison]::OrdinalIgnoreCase); $commandMatches = $_.CommandLine -and $_.CommandLine.IndexOf($installDir + '\\', [StringComparison]::OrdinalIgnoreCase) -ge 0; $gameName -and ($exeMatches -or $commandMatches) }}); ConvertTo-Json -InputObject @($processes | ForEach-Object {{ [PSCustomObject]@{{ processId = [int]$_.ProcessId; name = [string]$_.Name }} }}) -Compress"
+            "$ErrorActionPreference = 'Stop'; $installDir = [System.IO.Path]::GetFullPath('{quoted_install_dir}').TrimEnd([char]'\\'); $processes = @(Get-CimInstance -ClassName Win32_Process | Where-Object {{ $gameExecutable = $_.Name -match '^(ProjectZomboid(?:32|64)?)\\.exe$'; $exeMatches = $_.ExecutablePath -and $_.ExecutablePath.StartsWith($installDir + '\\', [StringComparison]::OrdinalIgnoreCase); $commandMatches = $_.CommandLine -and $_.CommandLine.IndexOf($installDir + '\\', [StringComparison]::OrdinalIgnoreCase) -ge 0; $javaFromInstall = $_.Name -match '^javaw?\\.exe$' -and ($exeMatches -or $commandMatches); $gameExecutable -or $javaFromInstall }}); ConvertTo-Json -InputObject @($processes | ForEach-Object {{ [PSCustomObject]@{{ processId = [int]$_.ProcessId; name = [string]$_.Name }} }}) -Compress"
         );
         let mut command = Command::new("powershell.exe");
         command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
@@ -675,36 +675,43 @@ fn launch_game_inner(app: AppHandle) -> Result<(), String> {
     }
 
     let launch_script = selected_launch_script(&app)?;
-    if !launch_script.is_file() {
-        return Err(
-            "O arquivo de inicialização escolhido não foi encontrado. Confira as configurações."
-                .into(),
-        );
-    }
-    let working_dir = launch_script
-        .parent()
-        .ok_or_else(|| "Não foi possível acessar a pasta do arquivo escolhido.".to_string())?;
+    let (launch_file, working_dir) = if launch_script.is_file() {
+        let working_dir = launch_script
+            .parent()
+            .ok_or_else(|| "Não foi possível acessar a pasta do arquivo escolhido.".to_string())?
+            .to_path_buf();
+        (launch_script, working_dir)
+    } else {
+        let fallback_executable = install_dir.join("ProjectZomboid64.exe");
+        if !fallback_executable.is_file() {
+            return Err(
+                "O arquivo de inicialização escolhido não foi encontrado. Confira as configurações."
+                    .into(),
+            );
+        }
+        (fallback_executable, install_dir)
+    };
 
-    let is_executable = launch_script
+    let is_executable = launch_file
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
     let mut command = if is_executable {
-        Command::new(&launch_script)
+        Command::new(&launch_file)
     } else {
         let mut command = Command::new("cmd.exe");
         #[cfg(windows)]
         {
-            let command_args = format!("\"{}\"", launch_script.display());
+            let command_args = format!("\"{}\"", launch_file.display());
             command
                 .args(["/D", "/C"])
                 .raw_arg(format!("\"{command_args}\""));
         }
         #[cfg(not(windows))]
-        command.args(["/D", "/C"]).arg(&launch_script);
+        command.args(["/D", "/C"]).arg(&launch_file);
         command
     };
-    command.current_dir(working_dir);
+    command.current_dir(&working_dir);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
 
@@ -890,14 +897,28 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
 
 fn read_settings(app: &AppHandle) -> Result<Settings, String> {
     let path = settings_path(app)?;
-    if !path.exists() {
-        return Ok(Settings::default());
+    let mut settings = if path.exists() {
+        let bytes = fs::read(&path)
+            .map_err(|_| "Não foi possível ler as configurações do launcher.".to_string())?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| "As configurações do launcher estão inválidas.".to_string())?
+    } else {
+        Settings::default()
+    };
+
+    let installer_language_path = path.with_file_name("installer-language.txt");
+    if let Ok(installer_language) = fs::read_to_string(&installer_language_path) {
+        if settings.language.is_none() {
+            let installer_language = installer_language.trim();
+            if matches!(installer_language, "en" | "pt-BR") {
+                settings.language = Some(installer_language.to_string());
+                write_settings(app, &settings)?;
+            }
+        }
+        let _ = fs::remove_file(installer_language_path);
     }
 
-    let bytes = fs::read(path)
-        .map_err(|_| "Não foi possível ler as configurações do launcher.".to_string())?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| "As configurações do launcher estão inválidas.".to_string())
+    Ok(settings)
 }
 
 fn write_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
@@ -1424,8 +1445,6 @@ fn is_game_install(path: &Path) -> bool {
     path.join("ProjectZomboid64.exe").is_file()
         && path.join("projectzomboid.jar").is_file()
         && path.join("jre64").is_dir()
-        && path.join("Start-PZ-NoSteam.cmd").is_file()
-        && path.join("pzopt-launch.cmd").is_file()
 }
 
 fn move_game_installation_inner(

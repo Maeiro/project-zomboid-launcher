@@ -321,7 +321,7 @@ function App() {
 
     setAppUpdateState("checking");
     setAppUpdateError("");
-    const request = check()
+    const request = checkUpdaterWithRetry()
       .then(async (update) => {
         setAvailableAppUpdate(update);
         setAppUpdateProgress(null);
@@ -341,6 +341,23 @@ function App() {
       });
     appUpdateCheckRef.current = request;
     return request;
+  }
+
+  async function checkUpdaterWithRetry(): Promise<TauriUpdate | null> {
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        return await check({ timeout: 15_000 });
+      } catch (error) {
+        lastError = error;
+        if (attempt === 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1_200));
+        }
+      }
+    }
+
+    throw lastError;
   }
 
   async function installAppUpdate(update: TauriUpdate) {
@@ -393,6 +410,12 @@ function App() {
   useEffect(() => {
     closeLauncherOnGameStartRef.current = launcherSettings?.closeLauncherOnGameStart ?? false;
   }, [launcherSettings?.closeLauncherOnGameStart]);
+
+  useEffect(() => {
+    if (!message) return;
+    const timeout = window.setTimeout(() => setMessage(""), messageType === "error" ? 9000 : 5000);
+    return () => window.clearTimeout(timeout);
+  }, [message, messageType]);
 
   useEffect(() => {
     if (!showStartupUpdateScreen || appUpdateState !== "current") return;
@@ -1094,6 +1117,21 @@ function App() {
         </div>
       </header>
 
+      {message && (
+        <div
+          className={`message toast-notification ${messageType}`}
+          role={messageType === "error" ? "alert" : "status"}
+          aria-live={messageType === "error" ? "assertive" : "polite"}
+          aria-atomic="true"
+        >
+          <span className="message-mark" aria-hidden="true">{messageType === "success" ? "✓" : "!"}</span>
+          <span>{t(message)}</span>
+          <button type="button" onClick={() => setMessage("")} aria-label={t("Fechar")} title={t("Fechar")}>
+            <CloseIcon />
+          </button>
+        </div>
+      )}
+
       <section className={"content " + (page === "mods" ? "mods-content" : page === "settings" ? "settings-content" : "")}>
         <img className="scene-backdrop" src={heroImage} alt="" aria-hidden="true" />
         {page === "mods" ? (
@@ -1111,8 +1149,6 @@ function App() {
             progress={progress}
             progressTitle={progressTitle}
             percent={percent}
-            message={message}
-            messageType={messageType}
             cancelling={cancelling}
             previewMode={previewMode}
             packageVersion={packageVersion}
@@ -1141,8 +1177,6 @@ function App() {
             installationAction={installationAction}
             settings={launcherSettings}
             disabled={busy || launching || appUpdating || settingsBusy || previewMode}
-            message={message}
-            messageType={messageType}
             onClearMessage={() => setMessage("")}
             onChooseGameFolder={chooseFolder}
             onMoveGameInstallation={moveGameInstallation}
@@ -1252,13 +1286,6 @@ function App() {
                   </>
                 )}
               </div>
-            </div>
-          )}
-
-          {message && (
-            <div className={"message " + messageType} role={messageType === "error" ? "alert" : "status"}>
-              <span className="message-mark">{messageType === "success" ? "✓" : "!"}</span>
-              <span>{t(message)}</span>
             </div>
           )}
 
@@ -1398,8 +1425,6 @@ type SettingsPageProps = {
   installationAction: InstallationAction;
   settings: LauncherSettings | null;
   disabled: boolean;
-  message: string;
-  messageType: "error" | "success" | "warning";
   onClearMessage: () => void;
   onChooseGameFolder: () => void;
   onMoveGameInstallation: (destinationParent: string) => Promise<boolean>;
@@ -1426,8 +1451,6 @@ function SettingsPage({
   installationAction,
   settings,
   disabled,
-  message,
-  messageType,
   onClearMessage,
   onChooseGameFolder,
   onMoveGameInstallation,
@@ -1614,7 +1637,9 @@ function SettingsPage({
             <span className="settings-badge">{t(settings?.customLaunchScript ? "Arquivo personalizado" : "Padrão do jogo")}</span>
           </div>
           <p>{t("Escolha um arquivo .exe, .cmd ou .bat. Ele será executado a partir da própria pasta.")}</p>
-          <strong title={settings?.launchScript}>{settings?.launchScript ?? t("Carregando configurações…")}</strong>
+          <strong title={settings?.launchScript ? displayPath(settings.launchScript) : undefined}>
+            {settings?.launchScript ? displayPath(settings.launchScript) : t("Carregando configurações…")}
+          </strong>
         </div>
         <div className="settings-actions">
           <button className="folder-button settings-action" type="button" onClick={onChooseLaunchScript} disabled={controlsDisabled}>
@@ -1765,12 +1790,6 @@ function SettingsPage({
       <p className="settings-note">{t("Alterar uma pasta não move os arquivos que já estão no local anterior.")}</p>
       <p className="settings-note">{t("Os links precisam apontar para arquivos do Google Drive compartilhados com acesso para os usuários do launcher.")}</p>
 
-      {message && (
-        <div className={"message " + messageType} role={messageType === "error" ? "alert" : "status"}>
-          <span className="message-mark">{messageType === "success" ? "✓" : "!"}</span>
-          <span>{t(message)}</span>
-        </div>
-      )}
     </section>
     {pendingMoveParent && moveDestination && (
       <div className="modal-backdrop">
@@ -1782,9 +1801,6 @@ function SettingsPage({
             <span>{t("Novo local")}</span>
             <strong>{moveDestination}</strong>
           </div>
-          {message && messageType === "error" && (
-            <div className="message error" role="alert"><span>{t(message)}</span></div>
-          )}
           <div className="modal-actions">
             <button className="folder-button" type="button" onClick={() => setPendingMoveParent(null)} disabled={installationAction !== null}>
               {t("Cancelar")}
@@ -1810,9 +1826,6 @@ function SettingsPage({
           <h2 id="delete-installation-title">{t("Excluir a instalação atual?")}</h2>
           <p>{t("Todos os arquivos desta pasta serão excluídos permanentemente. Arquivos fora dela, como saves e mods armazenados no perfil do usuário, não serão removidos.")}</p>
           {installDir && <div className="installation-destination"><span>{t("Pasta a excluir")}</span><strong>{installDir}</strong></div>}
-          {message && messageType === "error" && (
-            <div className="message error" role="alert"><span>{t(message)}</span></div>
-          )}
           <div className="modal-actions">
             <button className="folder-button" type="button" onClick={() => setPendingDelete(false)} disabled={installationAction !== null}>
               {t("Cancelar")}
@@ -1858,8 +1871,6 @@ type ModsLibraryProps = {
   progress: InstallProgress | null;
   progressTitle: string;
   percent: number;
-  message: string;
-  messageType: "error" | "success" | "warning";
   cancelling: boolean;
   previewMode: boolean;
   packageVersion: ModPackageUpdateStatus;
@@ -1885,8 +1896,6 @@ function ModsLibrary({
   progress,
   progressTitle,
   percent,
-  message,
-  messageType,
   cancelling,
   previewMode,
   packageVersion,
@@ -2072,13 +2081,6 @@ function ModsLibrary({
         </div>
       )}
 
-      {message && (
-        <div className={`message ${messageType}`} role={messageType === "error" ? "alert" : "status"}>
-          <span className="message-mark">{messageType === "success" ? "✓" : "!"}</span>
-          <span>{t(message)}</span>
-        </div>
-      )}
-
       <div className="mods-controls">
         <div className="mod-search">
           <SearchIcon />
@@ -2104,19 +2106,19 @@ function ModsLibrary({
       <div className="installed-mod-list" aria-live="polite">
         {filteredMods.length > 0 && (
           <div className="installed-mod-head">
-            <input
-              ref={visibleSelectionRef}
-              type="checkbox"
-              checked={allVisibleSelected}
-              onChange={toggleVisibleSelection}
-              disabled={busy || appUpdating || previewMode || filteredMods.length === 0}
-              aria-label={t("Selecionar todos os mods visíveis")}
-              title={t("Selecionar todos os mods visíveis")}
-            />
-            <span />
-            <span>{t("Mod")}</span>
-            <span>Builds</span>
-            <span>{t("Pacote")}</span>
+            <label className="installed-mod-select-all">
+              <input
+                ref={visibleSelectionRef}
+                type="checkbox"
+                checked={allVisibleSelected}
+                onChange={toggleVisibleSelection}
+                disabled={busy || appUpdating || previewMode || filteredMods.length === 0}
+                aria-label={t("Selecionar todos os mods visíveis")}
+                title={t("Selecionar todos os mods visíveis")}
+              />
+              <span>{t("Selecionar todos os mods visíveis")}</span>
+            </label>
+            <span>{t(filteredMods.length === 1 ? "{count} resultado" : "{count} resultados", { count: filteredMods.length })}</span>
           </div>
         )}
         {loading ? (
@@ -2140,12 +2142,14 @@ function ModsLibrary({
             <span className="installed-mod-copy">
               <strong title={mod.name}>{mod.name}</strong>
               <small title={`${mod.id} · ${mod.folderName}`}>{mod.id} · {mod.folderName}{mod.version ? ` · v${mod.version}` : ""}</small>
-            </span>
-            <span className="build-list">
-              {mod.supportedBuilds.length ? mod.supportedBuilds.map((build) => `B${build}`).join(" · ") : t("Não indicado")}
-            </span>
-            <span className={`package-badge ${snapshot?.packageKnown ? mod.inLastPackage ? "in-package" : "outside-package" : "unknown-package"}`}>
-              {snapshot?.packageKnown ? mod.inLastPackage ? t("No pacote") : t("Fora do pacote") : t("Sem sincronização")}
+              <span className="installed-mod-meta">
+                <span className="build-list">
+                  {mod.supportedBuilds.length ? mod.supportedBuilds.map((build) => `B${build}`).join(" · ") : t("Não indicado")}
+                </span>
+                <span className={`package-badge ${snapshot?.packageKnown ? mod.inLastPackage ? "in-package" : "outside-package" : "unknown-package"}`}>
+                  {snapshot?.packageKnown ? mod.inLastPackage ? t("No pacote") : t("Fora do pacote") : t("Sem sincronização")}
+                </span>
+              </span>
             </span>
           </label>
         ))}

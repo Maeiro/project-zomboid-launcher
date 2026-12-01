@@ -563,6 +563,35 @@ button:focus-visible {
   font-weight: 700;
 }
 
+.toast-notification {
+  position: fixed;
+  top: 88px;
+  left: 50%;
+  z-index: 8;
+  display: grid;
+  width: min(560px, calc(100vw - 36px));
+  max-height: min(150px, calc(100vh - 110px));
+  grid-template-columns: 20px minmax(0, 1fr) 28px;
+  align-items: center;
+  gap: 10px;
+  overflow: auto;
+  padding: 10px 12px;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+  animation: toast-arrive 180ms ease-out both;
+  transform: translateX(-50%);
+}
+
+.toast-notification .message-mark { display: grid; width: 20px; height: 20px; place-items: center; border: 1px solid currentColor; border-radius: 50%; }
+.toast-notification > span:nth-child(2) { min-width: 0; }
+.toast-notification button { display: grid; width: 28px; height: 28px; place-items: center; border: 1px solid transparent; background: transparent; color: inherit; cursor: pointer; }
+.toast-notification button:hover { border-color: currentColor; background: rgba(255, 255, 255, 0.04); }
+.toast-notification button svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-width: 1.7; }
+
+@keyframes toast-arrive {
+  from { opacity: 0; transform: translate(-50%, -8px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
 .actions {
   display: flex;
   gap: 9px;
@@ -866,18 +895,15 @@ button:focus-visible {
   scrollbar-color: #49534e #171c1a;
   scrollbar-width: thin;
 }
-.installed-mod-head,
-.installed-mod-card {
-  display: grid;
-  grid-template-columns: 18px 42px minmax(0, 2fr) minmax(78px, 0.7fr) minmax(112px, auto);
-  align-items: center;
-  gap: 10px;
-}
 .installed-mod-head {
   position: sticky;
   top: 0;
   z-index: 1;
+  display: flex;
   min-height: 31px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   padding: 0 8px;
   border: 1px solid #39423e;
   background: #252d29;
@@ -885,13 +911,19 @@ button:focus-visible {
   font-size: calc(9px * var(--font-scale));
   font-weight: 600;
 }
+.installed-mod-select-all { display: inline-flex; min-width: 0; align-items: center; gap: 9px; cursor: pointer; }
+.installed-mod-head > span { flex: 0 0 auto; color: #9fa9a2; font-weight: 400; }
 .installed-mod-head input,
 .installed-mod-card input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .installed-mod-head input:disabled,
 .installed-mod-card input:disabled { cursor: default; }
 .installed-mod-card {
-  min-height: 58px;
-  padding: 5px 8px;
+  display: grid;
+  min-height: 70px;
+  grid-template-columns: 18px 42px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
   border: 1px solid transparent;
   border-bottom-color: #29312e;
   background: rgba(25, 31, 29, 0.48);
@@ -913,9 +945,10 @@ button:focus-visible {
 .installed-mod-thumbnail img { width: 100%; height: 100%; object-fit: cover; }
 .installed-mod-thumbnail svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.5; }
 .installed-mod-copy { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
-.installed-mod-copy strong { overflow: hidden; color: #e9e9e3; font-size: calc(12px * var(--font-scale)); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.installed-mod-copy small { overflow: hidden; color: #9aa19b; font-size: calc(9px * var(--font-scale)); text-overflow: ellipsis; white-space: nowrap; }
-.build-list { color: #bdc8c0; font-size: calc(10px * var(--font-scale)); white-space: nowrap; }
+.installed-mod-copy strong { color: #e9e9e3; font-size: calc(12px * var(--font-scale)); font-weight: 600; overflow-wrap: anywhere; }
+.installed-mod-copy small { color: #9aa19b; font-size: calc(9px * var(--font-scale)); line-height: 1.35; overflow-wrap: anywhere; }
+.installed-mod-meta { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 6px; }
+.build-list { width: fit-content; max-width: 100%; padding: 3px 7px; border: 1px solid #39443e; color: #bdc8c0; font-size: calc(9px * var(--font-scale)); line-height: 1.2; white-space: normal; }
 .package-badge { width: fit-content; max-width: 100%; padding: 4px 7px; border-radius: 2px; font-size: calc(9px * var(--font-scale)); white-space: nowrap; }
 .package-badge.in-package { background: #253328; color: #a5c09e; }
 .package-badge.outside-package { background: #252b29; color: #9ba6a0; }
@@ -1054,10 +1087,8 @@ button:focus-visible {
   .mods-controls > select { flex: 0 0 145px; }
   .mods-result-count { order: 3; flex: 1 1 100%; text-align: left; white-space: normal; }
   .remove-selected-button { flex: 1 0 auto; }
-  .installed-mod-head,
-  .installed-mod-card { grid-template-columns: 18px 36px minmax(0, 1fr) minmax(70px, auto); gap: 7px; }
-  .installed-mod-head > :nth-child(4),
-  .installed-mod-card > .build-list { display: none; }
+  .installed-mod-card { grid-template-columns: 18px 34px minmax(0, 1fr); align-items: start; gap: 8px; }
+  .installed-mod-card input { margin-top: 5px; }
   .installed-mod-thumbnail { width: 34px; height: 34px; }
 }
 
