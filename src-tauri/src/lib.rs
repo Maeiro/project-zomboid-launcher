@@ -61,6 +61,10 @@ struct Settings {
     game_archive_url: Option<String>,
     #[serde(default)]
     mods_archive_url: Option<String>,
+    #[serde(default)]
+    auto_activate_package_mods: Option<bool>,
+    #[serde(default)]
+    append_package_mods: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -69,6 +73,13 @@ struct LauncherStatus {
     install_dir: String,
     installed: bool,
     busy: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GameProcess {
+    process_id: u32,
+    name: String,
 }
 
 #[derive(Serialize)]
@@ -83,6 +94,8 @@ struct LauncherSettingsSnapshot {
     custom_game_archive_url: bool,
     mods_archive_url: String,
     custom_mods_archive_url: bool,
+    auto_activate_package_mods: bool,
+    append_package_mods: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -127,6 +140,9 @@ struct InstalledModsSnapshot {
 struct InstallModsResult {
     mods: Vec<ModInstallSummary>,
     package_manifest_saved: bool,
+    active_mods_updated: bool,
+    active_mod_count: usize,
+    active_mods_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -196,6 +212,76 @@ fn get_status(
 }
 
 #[tauri::command]
+fn get_running_game_processes(app: AppHandle) -> Result<Vec<GameProcess>, String> {
+    running_game_processes(&selected_install_dir(&app)?)
+}
+
+#[tauri::command]
+fn force_stop_game(app: AppHandle) -> Result<usize, String> {
+    let install_dir = selected_install_dir(&app)?;
+    let processes = running_game_processes(&install_dir)?;
+    let mut stopped = 0;
+
+    for process in processes {
+        let still_running = running_game_processes(&install_dir)?
+            .iter()
+            .any(|candidate| {
+                candidate.process_id == process.process_id
+                    && candidate.name.eq_ignore_ascii_case(&process.name)
+            });
+        if !still_running {
+            continue;
+        }
+
+        let mut command = Command::new("taskkill.exe");
+        command.args(["/PID", &process.process_id.to_string(), "/T", "/F"]);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let output = command
+            .output()
+            .map_err(|_| "Não foi possível encerrar o jogo. Tente novamente.".to_string())?;
+        if output.status.success() {
+            stopped += 1;
+        } else if running_game_processes(&install_dir)?
+            .iter()
+            .any(|candidate| candidate.process_id == process.process_id)
+        {
+            return Err("Não foi possível encerrar o jogo. Tente novamente.".into());
+        }
+    }
+
+    Ok(stopped)
+}
+
+fn running_game_processes(install_dir: &Path) -> Result<Vec<GameProcess>, String> {
+    #[cfg(windows)]
+    {
+        let quoted_install_dir = install_dir.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; $installDir = [System.IO.Path]::GetFullPath('{quoted_install_dir}').TrimEnd([char]'\\'); $processes = @(Get-CimInstance -ClassName Win32_Process | Where-Object {{ $gameName = $_.Name -match '^(ProjectZomboid(?:32|64)?|javaw?)\\.exe$'; $exeMatches = $_.ExecutablePath -and $_.ExecutablePath.StartsWith($installDir + '\\', [StringComparison]::OrdinalIgnoreCase); $commandMatches = $_.CommandLine -and $_.CommandLine.IndexOf($installDir + '\\', [StringComparison]::OrdinalIgnoreCase) -ge 0; $gameName -and ($exeMatches -or $commandMatches) }}); ConvertTo-Json -InputObject @($processes | ForEach-Object {{ [PSCustomObject]@{{ processId = [int]$_.ProcessId; name = [string]$_.Name }} }}) -Compress"
+        );
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        command.creation_flags(0x08000000);
+        let output = command
+            .output()
+            .map_err(|_| "Não foi possível verificar se o jogo está em execução.".to_string())?;
+        if !output.status.success() {
+            return Err("Não foi possível verificar se o jogo está em execução.".into());
+        }
+        let output = String::from_utf8_lossy(&output.stdout);
+        return serde_json::from_str(&output)
+            .map_err(|_| "Não foi possível verificar se o jogo está em execução.".to_string());
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = install_dir;
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
 fn get_mods_path(app: AppHandle) -> Result<String, String> {
     Ok(user_mods_dir(&app)?.to_string_lossy().into_owned())
 }
@@ -232,6 +318,8 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
             .clone()
             .unwrap_or_else(|| MODS_DRIVE_DOWNLOAD_URL.to_string()),
         custom_mods_archive_url: settings.mods_archive_url.is_some(),
+        auto_activate_package_mods: settings.auto_activate_package_mods.unwrap_or(true),
+        append_package_mods: settings.append_package_mods.unwrap_or(false),
     })
 }
 
@@ -246,6 +334,19 @@ fn set_launcher_language(
 
     let mut settings = read_settings(&app)?;
     settings.language = Some(language);
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
+}
+
+#[tauri::command]
+fn set_mod_activation_options(
+    app: AppHandle,
+    auto_activate_package_mods: bool,
+    append_package_mods: bool,
+) -> Result<LauncherSettingsSnapshot, String> {
+    let mut settings = read_settings(&app)?;
+    settings.auto_activate_package_mods = Some(auto_activate_package_mods);
+    settings.append_package_mods = Some(append_package_mods);
     write_settings(&app, &settings)?;
     get_launcher_settings(app)
 }
@@ -347,6 +448,9 @@ async fn remove_installed_mods(
     folder_names: Vec<String>,
     control: State<'_, InstallControl>,
 ) -> Result<RemoveModsResult, String> {
+    if !running_game_processes(&selected_install_dir(&app)?)?.is_empty() {
+        return Err("Feche o Project Zomboid antes de atualizar ou remover mods.".into());
+    }
     if control.busy.swap(true, Ordering::AcqRel) {
         return Err("Aguarde a operação atual terminar.".into());
     }
@@ -403,6 +507,9 @@ async fn install_mods(
     app: AppHandle,
     control: State<'_, InstallControl>,
 ) -> Result<InstallModsResult, String> {
+    if !running_game_processes(&selected_install_dir(&app)?)?.is_empty() {
+        return Err("Feche o Project Zomboid antes de atualizar ou remover mods.".into());
+    }
     if control.busy.swap(true, Ordering::AcqRel) {
         return Err("Outra instalação já está em andamento.".into());
     }
@@ -425,29 +532,47 @@ fn launch_game(app: AppHandle) -> Result<(), String> {
     if !is_game_install(&install_dir) {
         return Err("A instalação do jogo não foi encontrada. Instale o jogo novamente.".into());
     }
+    if !running_game_processes(&install_dir)?.is_empty() {
+        return Err("O Project Zomboid já está em execução.".into());
+    }
 
     let launch_script = selected_launch_script(&app)?;
     if !launch_script.is_file() {
         return Err(
-            "O script de inicialização escolhido não foi encontrado. Confira as configurações."
+            "O arquivo de inicialização escolhido não foi encontrado. Confira as configurações."
                 .into(),
         );
     }
     let working_dir = launch_script
         .parent()
-        .ok_or_else(|| "Não foi possível acessar a pasta do script escolhido.".to_string())?;
+        .ok_or_else(|| "Não foi possível acessar a pasta do arquivo escolhido.".to_string())?;
 
-    let mut command = Command::new("cmd.exe");
-    command
-        .args(["/D", "/C"])
-        .arg(format!("\"{}\"", launch_script.display()))
-        .current_dir(working_dir);
+    let is_executable = launch_script
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+    let mut command = if is_executable {
+        Command::new(&launch_script)
+    } else {
+        let mut command = Command::new("cmd.exe");
+        #[cfg(windows)]
+        {
+            let command_args = format!("\"{}\"", launch_script.display());
+            command
+                .args(["/D", "/C"])
+                .raw_arg(format!("\"{command_args}\""));
+        }
+        #[cfg(not(windows))]
+        command.args(["/D", "/C"]).arg(&launch_script);
+        command
+    };
+    command.current_dir(working_dir);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
 
     command
         .spawn()
-        .map_err(|_| "Não foi possível iniciar o jogo pelo script configurado.".to_string())?;
+        .map_err(|_| "Não foi possível iniciar o jogo pelo arquivo configurado.".to_string())?;
     Ok(())
 }
 
@@ -522,14 +647,14 @@ fn validate_launch_script(path: &str) -> Result<String, String> {
         .and_then(|extension| extension.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !path.is_absolute() || !matches!(extension.as_str(), "cmd" | "bat") {
-        return Err("Escolha um arquivo .cmd ou .bat válido.".into());
+    if !path.is_absolute() || !matches!(extension.as_str(), "cmd" | "bat" | "exe") {
+        return Err("Escolha um arquivo .exe, .cmd ou .bat válido.".into());
     }
 
     let metadata = fs::symlink_metadata(&path)
-        .map_err(|_| "O script escolhido não existe ou não pode ser acessado.".to_string())?;
+        .map_err(|_| "O arquivo escolhido não existe ou não pode ser acessado.".to_string())?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err("Escolha um arquivo .cmd ou .bat válido.".into());
+        return Err("Escolha um arquivo .exe, .cmd ou .bat válido.".into());
     }
 
     Ok(path.to_string_lossy().into_owned())
@@ -654,6 +779,152 @@ fn write_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     if fs::rename(&temporary_path, &path).is_err() {
         let _ = fs::remove_file(temporary_path);
         return Err("Não foi possível salvar as configurações do launcher.".into());
+    }
+    Ok(())
+}
+
+fn update_active_mods(
+    mods_dir: &Path,
+    package_mods: &[ModInstallSummary],
+    append: bool,
+) -> Result<usize, String> {
+    let path = mods_dir.join("default.txt");
+    let contents = if path.exists() {
+        fs::read_to_string(&path)
+            .map_err(|_| "Não foi possível ler a lista ativa de mods do jogo.".to_string())?
+    } else {
+        "VERSION = 1,\n\nmods\n{\n}\n\nmaps\n{\n}\n".to_string()
+    };
+    let updated = replace_active_mods(&contents, package_mods, append)?;
+    let temporary_path = path.with_file_name(format!(
+        ".pz-launcher-default-{}-{}.tmp",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::write(&temporary_path, updated.0.as_bytes())
+        .map_err(|_| "Não foi possível salvar a lista ativa de mods do jogo.".to_string())?;
+    if fs::rename(&temporary_path, &path).is_err() {
+        let _ = fs::remove_file(temporary_path);
+        return Err("Não foi possível salvar a lista ativa de mods do jogo.".into());
+    }
+    Ok(updated.1)
+}
+
+fn activate_package_mods(
+    settings: &Settings,
+    mods_dir: &Path,
+    package_mods: &[ModInstallSummary],
+) -> (bool, usize, Option<String>) {
+    if !settings.auto_activate_package_mods.unwrap_or(true) {
+        return (false, 0, None);
+    }
+    if let Err(error) = ensure_directory(mods_dir, "Não foi possível acessar a pasta de mods.") {
+        return (false, 0, Some(error));
+    }
+    match update_active_mods(
+        mods_dir,
+        package_mods,
+        settings.append_package_mods.unwrap_or(false),
+    ) {
+        Ok(count) => (true, count, None),
+        Err(error) => (false, 0, Some(error)),
+    }
+}
+
+fn replace_active_mods(
+    contents: &str,
+    package_mods: &[ModInstallSummary],
+    append: bool,
+) -> Result<(String, usize), String> {
+    let lines = contents.split_inclusive('\n').collect::<Vec<_>>();
+    let mods_section = lines
+        .iter()
+        .position(|line| line.trim() == "mods")
+        .ok_or_else(|| "A lista ativa de mods do jogo tem um formato inválido.".to_string())?;
+    let opening = (mods_section + 1..lines.len())
+        .find(|index| lines[*index].trim() == "{")
+        .ok_or_else(|| "A lista ativa de mods do jogo tem um formato inválido.".to_string())?;
+
+    let mut depth = 0_i32;
+    let mut closing = None;
+    for (index, line) in lines.iter().enumerate().skip(opening) {
+        depth += line.matches('{').count() as i32;
+        depth -= line.matches('}').count() as i32;
+        if depth == 0 {
+            closing = Some(index);
+            break;
+        }
+    }
+    let closing = closing
+        .ok_or_else(|| "A lista ativa de mods do jogo tem um formato inválido.".to_string())?;
+
+    let body = &lines[opening + 1..closing];
+    let mut active_ids = Vec::new();
+    let mut seen = HashSet::new();
+    if append {
+        for line in body {
+            if let Some(id) = active_mod_id(line) {
+                add_active_mod(&mut active_ids, &mut seen, id)?;
+            }
+        }
+    }
+    for package_mod in package_mods {
+        add_active_mod(&mut active_ids, &mut seen, &package_mod.id)?;
+    }
+
+    let newline = if contents.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let indent = body
+        .iter()
+        .find(|line| active_mod_id(line).is_some())
+        .map(|line| line.len() - line.trim_start().len())
+        .unwrap_or(4);
+    let entries = active_ids
+        .iter()
+        .map(|id| format!("{}mod = {id},", " ".repeat(indent)))
+        .collect::<Vec<_>>();
+    let entries = entries
+        .iter()
+        .map(|entry| format!("{entry}{newline}"))
+        .collect::<String>();
+
+    let mut updated = lines[..=opening].concat();
+    updated.push_str(&entries);
+    for line in body {
+        if active_mod_id(line).is_none() {
+            updated.push_str(line);
+        }
+    }
+    updated.push_str(&lines[closing..].concat());
+    Ok((updated, active_ids.len()))
+}
+
+fn active_mod_id(line: &str) -> Option<&str> {
+    let (key, value) = line.trim().trim_end_matches(',').split_once('=')?;
+    (key.trim() == "mod").then_some(value.trim())
+}
+
+fn add_active_mod(
+    active_ids: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    id: &str,
+) -> Result<(), String> {
+    if id.trim().is_empty()
+        || id
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '{' | '}' | ',' | '='))
+    {
+        return Err("Um mod do pacote tem um ID inválido para a lista ativa do jogo.".into());
+    }
+    let id = id.trim();
+    if seen.insert(id.to_string()) {
+        active_ids.push(id.to_string());
     }
     Ok(())
 }
@@ -1154,6 +1425,7 @@ async fn install_mods_inner(
 ) -> Result<InstallModsResult, String> {
     let source = mods_archive_source(&app)?;
     let mods_dir = user_mods_dir(&app)?;
+    let settings = read_settings(&app)?;
     let profile_dir = mods_dir
         .parent()
         .ok_or_else(|| "Não foi possível acessar a pasta de mods do usuário.".to_string())?;
@@ -1183,10 +1455,15 @@ async fn install_mods_inner(
         if package.mods.is_empty() {
             let package_manifest_saved =
                 write_package_manifest(&app, &package.mods, source_revision).is_ok();
+            let (active_mods_updated, active_mod_count, active_mods_error) =
+                activate_package_mods(&settings, &mods_dir, &package.mods);
             emit_progress(&app, "complete", 0, 0);
             return Ok(InstallModsResult {
                 mods: package.mods,
                 package_manifest_saved,
+                active_mods_updated,
+                active_mod_count,
+                active_mods_error,
             });
         }
 
@@ -1237,6 +1514,8 @@ async fn install_mods_inner(
         )?;
         let package_manifest_saved =
             write_package_manifest(&app, &package.mods, source_revision).is_ok();
+        let (active_mods_updated, active_mod_count, active_mods_error) =
+            activate_package_mods(&settings, &mods_dir, &package.mods);
         emit_progress(
             &app,
             "complete",
@@ -1246,6 +1525,9 @@ async fn install_mods_inner(
         Ok(InstallModsResult {
             mods: package.mods,
             package_manifest_saved,
+            active_mods_updated,
+            active_mod_count,
+            active_mods_error,
         })
     }
     .await;
@@ -2391,9 +2673,12 @@ pub fn run() {
         .manage(InstallControl::default())
         .invoke_handler(tauri::generate_handler![
             get_status,
+            get_running_game_processes,
+            force_stop_game,
             get_mods_path,
             get_launcher_settings,
             set_launcher_language,
+            set_mod_activation_options,
             set_mods_dir,
             set_launch_script,
             set_game_archive_url,

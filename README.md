@@ -6,9 +6,11 @@ A community launcher for Windows 10 and 11 (x64). It installs the configured Pro
 
 - Download and install the game package, with support for resuming interrupted downloads.
 - Install or update the complete mod package and remove installed mods from the launcher.
+- Activate package mods automatically after installation, either replacing the active list or appending to it.
 - Check whether the installed mod package is out of date and recommend an update before starting the game.
 - Check for launcher updates on startup and while the app is open.
-- Configure the game folder, mods folder, download links, and game launch script.
+- Detect when the game is running and offer a confirmed force close.
+- Configure the game folder, mods folder, download links, and game executable or startup script.
 
 ## Install and play
 
@@ -23,9 +25,9 @@ The archive is stored next to the selected game folder during installation and d
 
 ## Mods
 
-The launcher installs and updates mods from the configured mod package. You can change the mods folder and package download link in **Configurações** (Settings). Mods removed from the package remain installed until you remove them from the launcher.
+The launcher installs and updates mods from the configured mod package. By default, a successful package install replaces the active list in the configured mods folder's `default.txt` with the package's mod IDs. You can disable automatic activation or choose to append package mods without deactivating other mods in **Configurações** (Settings). Mods removed from the package remain installed until you remove them from the launcher.
 
-Close Project Zomboid before updating or removing mods. The launcher does not change the game's saved mod presets.
+Close Project Zomboid before updating or removing mods. The launcher does not change named mod presets or the mod lists stored in existing saves.
 
 ## Settings
 
@@ -33,11 +35,11 @@ Open **Configurações** (Settings) to change:
 
 - The game installation folder.
 - The mods folder.
-- The `.cmd` or `.bat` script used to start the game.
+- The `.exe`, `.cmd`, or `.bat` file used to start the game.
 - The Google Drive link for the game archive.
 - The Google Drive link for the mod package.
 
-The configured scripts run from their own folder. Drive links must point to files shared with launcher users.
+The configured startup file runs from its own folder. Drive links must point to files shared with launcher users.
 
 ## Build from source
 

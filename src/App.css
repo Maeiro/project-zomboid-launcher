@@ -107,6 +107,7 @@ button:focus-visible {
   color: var(--muted);
   cursor: pointer;
   font-size: 12px;
+  transition: color 150ms ease, border-color 180ms ease, background-color 150ms ease;
 }
 
 .section-tab:hover:not(:disabled),
@@ -135,6 +136,7 @@ button:focus-visible {
   cursor: pointer;
   font-size: 10px;
   white-space: nowrap;
+  transition: color 150ms ease, border-color 150ms ease, background-color 150ms ease, transform 150ms ease;
 }
 
 .app-update-button svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.7; }
@@ -175,6 +177,25 @@ button:focus-visible {
   background: linear-gradient(90deg, rgba(16, 20, 20, 0.18), rgba(16, 20, 20, 0.34) 38%, rgba(16, 20, 20, 0.9) 64%, #101414 100%);
   content: "";
   pointer-events: none;
+}
+
+.page-view {
+  animation: page-reveal 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes page-reveal {
+  from {
+    clip-path: inset(0 4% 0 0);
+    filter: blur(2px);
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    clip-path: inset(0);
+    filter: blur(0);
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .launch-panel {
@@ -223,6 +244,20 @@ button:focus-visible {
 
 .state-dot.ready {
   background: var(--green);
+}
+
+.state-dot.running {
+  background: #d9bd8d;
+  animation: running-pulse 2.2s ease-out infinite;
+}
+
+@keyframes running-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(217, 189, 141, 0); }
+  50% { box-shadow: 0 0 0 4px rgba(217, 189, 141, 0.12); }
+}
+
+.state-dot.unavailable {
+  background: var(--accent);
 }
 
 .folder-row {
@@ -285,6 +320,7 @@ button:focus-visible {
   color: #d0d4cd;
   cursor: pointer;
   font-size: 12px;
+  transition: color 150ms ease, border-color 150ms ease, background-color 150ms ease, transform 150ms ease;
 }
 
 .folder-button:hover,
@@ -330,9 +366,21 @@ button:focus-visible {
 
 .progress-track span {
   display: block;
+  width: 100%;
   height: 100%;
   background: var(--accent);
-  transition: width 180ms ease;
+  transform-origin: left center;
+  transition: transform 180ms ease;
+}
+
+.progress-track.indeterminate span {
+  width: 35%;
+  animation: progress-scan 1.35s ease-in-out infinite;
+}
+
+@keyframes progress-scan {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(300%); }
 }
 
 .progress-meta {
@@ -351,6 +399,12 @@ button:focus-visible {
   color: #e0a992;
   font-size: 12px;
   line-height: 1.5;
+  animation: message-arrive 180ms ease-out both;
+}
+
+@keyframes message-arrive {
+  from { clip-path: inset(0 0 100% 0); opacity: 0; }
+  to { clip-path: inset(0); opacity: 1; }
 }
 
 .message.success {
@@ -390,15 +444,53 @@ button:focus-visible {
   cursor: pointer;
   font-size: 13px;
   font-weight: 600;
+  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
 }
 
 .primary-button:hover:not(:disabled) {
   background: #d6815d;
+  box-shadow: 0 5px 14px rgba(0, 0, 0, 0.2);
+  transform: translateY(-1px);
+}
+
+.primary-button:active:not(:disabled),
+.folder-button:active:not(:disabled),
+.cancel-button:active:not(:disabled) {
+  transform: translateY(0) scale(0.985);
 }
 
 .primary-button:disabled {
   cursor: wait;
   opacity: 0.76;
+}
+
+.primary-button.game-running-button:disabled {
+  cursor: default;
+}
+
+.force-stop-button {
+  min-height: 48px;
+  flex: 0 0 auto;
+  padding: 0 13px;
+  border: 1px solid #75483c;
+  border-radius: 3px;
+  background: #2a1e1a;
+  color: #e0a992;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  transition: background-color 150ms ease, border-color 150ms ease, transform 150ms ease;
+}
+
+.force-stop-button:hover:not(:disabled) {
+  border-color: #a7634f;
+  background: #38241f;
+  transform: translateY(-1px);
+}
+
+.force-stop-button:disabled {
+  cursor: default;
+  opacity: 0.62;
 }
 
 .primary-button svg {
@@ -483,6 +575,13 @@ button:focus-visible {
 .settings-source-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .settings-source-heading h2 { margin: 0; color: #e5e8e2; font-size: 12px; font-weight: 600; }
 .settings-source-heading p { margin: 5px 0 0; color: #929d96; font-size: 10px; line-height: 1.4; }
+.settings-checkbox-row { display: flex; align-items: flex-start; gap: 9px; color: #d9ded8; cursor: pointer; }
+.settings-checkbox-row input { width: 14px; height: 14px; flex: 0 0 auto; margin: 1px 0 0; accent-color: #d47753; }
+.settings-checkbox-row span { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
+.settings-checkbox-row strong { font-size: 10px; font-weight: 500; }
+.settings-checkbox-row small { color: #929d96; font-size: 9px; line-height: 1.4; }
+.settings-checkbox-row.nested { margin-left: 23px; }
+.settings-checkbox-row.disabled { cursor: default; opacity: 0.55; }
 .settings-source-control { display: flex; align-items: flex-end; gap: 10px; }
 .settings-source-field { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 5px; color: #a6b0a9; font-size: 9px; }
 .settings-source-field input { width: 100%; min-width: 0; min-height: 34px; padding: 0 9px; border: 1px solid #39433e; background: #0f1412; color: #e0e4de; font: inherit; font-size: 10px; }
@@ -550,8 +649,8 @@ button:focus-visible {
 .home-package-version { padding: 9px 10px; border: 1px solid var(--line); background: #121717; }
 .home-package-version.current { border-color: rgba(131, 167, 123, 0.3); background: rgba(131, 167, 123, 0.05); }
 .home-package-version.outdated { border-color: rgba(207, 118, 83, 0.42); background: rgba(207, 118, 83, 0.07); }
-.home-mods-update-button { display: flex; min-height: 32px; flex: 0 0 auto; align-items: center; justify-content: center; gap: 7px; padding: 0 9px; border: 1px solid #46504a; background: #1a211e; color: #dce2db; cursor: pointer; font-size: 10px; font-weight: 600; }
-.home-mods-update-button:hover:not(:disabled) { border-color: #d28462; background: #25201d; color: #f0b18f; }
+.home-mods-update-button { display: flex; min-height: 32px; flex: 0 0 auto; align-items: center; justify-content: center; gap: 7px; padding: 0 9px; border: 1px solid #46504a; background: #1a211e; color: #dce2db; cursor: pointer; font-size: 10px; font-weight: 600; transition: color 150ms ease, border-color 150ms ease, background-color 150ms ease, transform 150ms ease; }
+.home-mods-update-button:hover:not(:disabled) { border-color: #d28462; background: #25201d; color: #f0b18f; transform: translateY(-1px); }
 .home-mods-update-button:disabled { cursor: default; opacity: 0.55; }
 .home-mods-update-button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.7; }
 .package-version-mark { display: grid; width: 19px; height: 19px; flex: 0 0 auto; place-items: center; border: 1px solid currentColor; border-radius: 50%; font-size: 11px; font-weight: 700; }
@@ -565,10 +664,10 @@ button:focus-visible {
 .package-version-status.checking { color: #b7c6c0; }
 .package-version-status.unavailable { color: #d9bd8d; }
 .package-version-status.checking .package-version-mark { border-color: transparent; }
-.check-package-button { min-height: 27px; flex: 0 0 auto; padding: 0 8px; border: 1px solid #46504a; background: #171d1b; color: #d1d8d1; cursor: pointer; font-size: 9px; }
+.check-package-button { min-height: 40px; flex: 0 0 auto; padding: 0 10px; border: 1px solid #46504a; background: #171d1b; color: #d1d8d1; cursor: pointer; font-size: 10px; }
 .check-package-button:hover:not(:disabled) { border-color: #68766d; background: #222a26; }
 .check-package-button:disabled { cursor: default; opacity: 0.55; }
-.mods-package-row .actions { flex: 0 0 auto; }
+.mods-package-row .actions { flex: 0 0 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; }
 .mods-package-row .primary-button { min-height: 40px; min-width: 220px; padding: 0 12px; font-size: 11px; }
 .mods-package-row .primary-button svg { width: 17px; height: 17px; }
 .mods-package-row .cancel-button { min-height: 40px; }
@@ -655,6 +754,7 @@ button:focus-visible {
   border-bottom-color: #29312e;
   background: rgba(25, 31, 29, 0.48);
   cursor: pointer;
+  transition: background-color 130ms ease, border-color 130ms ease;
 }
 .installed-mod-card:hover { background: #1c2321; }
 .installed-mod-card.selected { border-color: #514034; background: #24221e; }
@@ -691,6 +791,12 @@ button:focus-visible {
   padding: 20px;
   place-items: center;
   background: rgba(3, 6, 5, 0.78);
+  animation: backdrop-arrive 160ms ease-out both;
+}
+
+@keyframes backdrop-arrive {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 .remove-mods-modal {
   position: relative;
@@ -701,6 +807,7 @@ button:focus-visible {
   border: 1px solid #3b4440;
   background: #19201e;
   box-shadow: 0 18px 54px rgba(0, 0, 0, 0.45);
+  animation: modal-arrive 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 .remove-mods-modal h2 { margin: 8px 0; font-size: 22px; letter-spacing: -0.03em; }
 .remove-mods-modal p { color: #b7c0b9; font-size: 11px; line-height: 1.55; }
@@ -711,6 +818,7 @@ button:focus-visible {
   border: 1px solid #5b493b;
   background: #1b211f;
   box-shadow: 0 18px 54px rgba(0, 0, 0, 0.45);
+  animation: modal-arrive 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 .outdated-package-modal h2 { margin: 9px 0; font-size: 23px; letter-spacing: -0.03em; }
 .outdated-package-modal p { margin: 10px 0 22px; color: #b9c2bb; font-size: 12px; line-height: 1.55; }
@@ -718,6 +826,17 @@ button:focus-visible {
 .play-outdated-button { min-height: 40px; }
 .update-before-play-button { min-height: 40px; min-width: 145px; flex: 0 0 auto; padding: 0 13px; font-size: 11px; }
 .update-before-play-button svg { width: 16px; height: 16px; }
+.force-stop-modal { width: min(440px, 100%); padding: 26px; border: 1px solid #75483c; background: #1b211f; box-shadow: 0 18px 54px rgba(0, 0, 0, 0.45); animation: modal-arrive 220ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+@keyframes modal-arrive {
+  from { opacity: 0; transform: translateY(9px) scale(0.99); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.force-stop-modal h2 { margin: 9px 0; font-size: 23px; letter-spacing: -0.03em; }
+.force-stop-modal p { margin: 10px 0 22px; color: #c9b5ab; font-size: 12px; line-height: 1.55; }
+.force-stop-confirm-button { display: flex; min-height: 40px; align-items: center; justify-content: center; gap: 8px; padding: 0 14px; border: 1px solid #a75f4b; border-radius: 3px; background: #8e493a; color: #fff5f1; cursor: pointer; font-size: 11px; font-weight: 600; }
+.force-stop-confirm-button:hover:not(:disabled) { background: #a65743; }
+.force-stop-confirm-button:disabled { cursor: wait; opacity: 0.7; }
 .modal-close { position: absolute; top: 12px; right: 12px; display: grid; width: 30px; height: 30px; place-items: center; border: 1px solid transparent; background: transparent; color: #9aa19b; cursor: pointer; }
 .modal-close:hover { border-color: var(--line); color: #e9e9e4; }
 .modal-close svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.6; }
@@ -770,9 +889,10 @@ button:focus-visible {
   .mods-package-row { align-items: stretch; flex-direction: column; }
   .mods-package-row p { max-width: none; }
   .package-version-status { flex-wrap: wrap; }
-  .check-package-button { margin-left: 27px; }
   .outdated-package-modal .modal-actions { flex-direction: column-reverse; }
   .outdated-package-modal .modal-actions button { width: 100%; }
+  .force-stop-modal .modal-actions { flex-direction: column-reverse; }
+  .force-stop-modal .modal-actions button { width: 100%; }
   .mods-controls > select { flex: 0 0 145px; }
   .mods-result-count { order: 3; flex: 1 1 100%; text-align: left; white-space: normal; }
   .remove-selected-button { flex: 1 0 auto; }
@@ -784,6 +904,31 @@ button:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .page-view {
+    animation: page-reveal-reduced 120ms ease-out both;
+  }
+
+  @keyframes page-reveal-reduced {
+    from { opacity: 0.72; }
+    to { opacity: 1; }
+  }
+
+  .modal-backdrop,
+  .message {
+    animation: none;
+  }
+
+  .remove-mods-modal,
+  .outdated-package-modal,
+  .force-stop-modal {
+    animation: modal-reveal-reduced 120ms ease-out both;
+  }
+
+  @keyframes modal-reveal-reduced {
+    from { opacity: 0.72; }
+    to { opacity: 1; }
+  }
+
   .button-spinner {
     animation: none;
     border-top-color: transparent;
@@ -791,5 +936,35 @@ button:focus-visible {
 
   .progress-track span {
     transition: none;
+  }
+
+  .progress-track.indeterminate span {
+    animation: none;
+    opacity: 0.72;
+    transform: none;
+  }
+
+  .state-dot.running {
+    animation: none;
+  }
+
+  .primary-button,
+  .folder-button,
+  .cancel-button,
+  .force-stop-button,
+  .home-mods-update-button,
+  .app-update-button {
+    transition: color 150ms ease, border-color 150ms ease, background-color 150ms ease;
+    transform: none;
+  }
+
+  .primary-button:hover:not(:disabled),
+  .force-stop-button:hover:not(:disabled),
+  .home-mods-update-button:hover:not(:disabled),
+  .primary-button:active:not(:disabled),
+  .folder-button:active:not(:disabled),
+  .cancel-button:active:not(:disabled) {
+    box-shadow: none;
+    transform: none;
   }
 }
