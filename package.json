@@ -13,6 +13,7 @@
     "@tauri-apps/api": "~2.12.5",
     "@tauri-apps/plugin-dialog": "^2.8.4",
     "@tauri-apps/plugin-updater": "^2.14.1",
+    "lucide-react": "^1.86.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

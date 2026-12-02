@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { check, type Update as TauriUpdate } from "@tauri-apps/plugin-updater";
+import { Settings } from "lucide-react";
 import { translate, type Language, type TranslationValues } from "./i18n";
 import heroImage from "./assets/pz-hero.webp";
 import logoImage from "./assets/pz-logo.png";
@@ -1367,10 +1368,7 @@ function App() {
                   aria-label={t("Configurações de inicialização")}
                   title={t("Configurações de inicialização")}
                 >
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M12.22 2h-.44a2 2 0 0 0-2 1.72l-.2 1.4a7.05 7.05 0 0 0-1.2.7l-1.4-.57a2 2 0 0 0-2.48.9l-.22.39a2 2 0 0 0 .48 2.59l1.1.9a7.13 7.13 0 0 0 0 1.4l-1.1.9a2 2 0 0 0-.48 2.59l.22.39a2 2 0 0 0 2.48.9l1.4-.57a7.05 7.05 0 0 0 1.2.7l.2 1.4a2 2 0 0 0 2 1.72h.44a2 2 0 0 0 2-1.72l.2-1.4a7.05 7.05 0 0 0 1.2-.7l1.4.57a2 2 0 0 0 2.48-.9l.22-.39a2 2 0 0 0-.48-2.59l-1.1-.9a7.13 7.13 0 0 0 0-1.4l1.1-.9a2 2 0 0 0 .48-2.59l-.22-.39a2 2 0 0 0-2.48-.9l-1.4.57a7.05 7.05 0 0 0-1.2-.7l-.2-1.4a2 2 0 0 0-2-1.72Z" />
-                    <circle cx="12" cy="12" r="3" />
-                  </svg>
+                  <Settings size={20} strokeWidth={1.8} aria-hidden="true" />
                 </summary>
                 <div className="launch-mode-popover">
                   <strong>{t("Modo de inicialização")}</strong>
