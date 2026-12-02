@@ -2182,6 +2182,29 @@ fn notify_game_install_complete(app: &AppHandle) {
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
+fn notify_mods_install_complete(app: &AppHandle, count: usize) {
+    use tauri_plugin_notification::NotificationExt;
+
+    let is_portuguese = read_settings(app)
+        .ok()
+        .and_then(|settings| settings.language)
+        .is_some_and(|language| language == "pt-BR");
+    let (title, body) = match (is_portuguese, count) {
+        (true, 1) => ("Mods instalados", "1 mod foi instalado ou atualizado.".to_string()),
+        (true, count) => (
+            "Mods instalados",
+            format!("{count} mods foram instalados ou atualizados."),
+        ),
+        (false, 1) => ("Mods installed", "1 mod was installed or updated.".to_string()),
+        (false, count) => (
+            "Mods installed",
+            format!("{count} mods were installed or updated."),
+        ),
+    };
+
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
 async fn install_mods_inner(
     app: AppHandle,
     cancelled: Arc<AtomicBool>,
@@ -2440,8 +2463,12 @@ async fn install_mods_inner(
     }
     match result {
         Ok((install_result, downloaded_parts)) => {
+            let downloaded_count = downloaded_parts.len();
             for archive in downloaded_parts {
                 let _ = fs::remove_file(archive);
+            }
+            if downloaded_count > 0 {
+                notify_mods_install_complete(&app, downloaded_count);
             }
             Ok(install_result)
         }

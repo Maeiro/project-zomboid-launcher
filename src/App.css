@@ -604,7 +604,7 @@ button:focus-visible {
 .launch-mode-button:hover,
 .launch-mode-control[open] > .launch-mode-button { border-color: #788b7d; background: #222a26; color: #f0e8df; }
 .launch-mode-button:focus-visible { outline: 2px solid #d28462; outline-offset: 2px; }
-.launch-mode-button svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.5; }
+.launch-mode-button svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.7; }
 .launch-mode-popover { position: absolute; right: 0; bottom: calc(100% + 10px); z-index: 4; width: min(280px, calc(100vw - 36px)); padding: 13px; border: 1px solid #46504a; background: #1b211f; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42); animation: modal-arrive 160ms ease-out both; }
 .launch-mode-popover > strong { display: block; margin-bottom: 11px; color: #aab4ac; font-size: calc(10px * var(--font-scale)); font-weight: 600; }
 .launch-mode-option { display: flex; align-items: flex-start; gap: 9px; color: #e0e4de; cursor: pointer; }
