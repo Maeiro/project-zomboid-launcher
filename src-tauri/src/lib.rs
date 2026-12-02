@@ -72,6 +72,8 @@ struct Settings {
     #[serde(default)]
     close_launcher_on_game_start: Option<bool>,
     #[serde(default)]
+    no_steam_mode: Option<bool>,
+    #[serde(default)]
     font_size: Option<String>,
 }
 
@@ -111,6 +113,7 @@ struct LauncherSettingsSnapshot {
     auto_activate_package_mods: bool,
     append_package_mods: bool,
     close_launcher_on_game_start: bool,
+    no_steam_mode: bool,
     font_size: String,
 }
 
@@ -428,6 +431,7 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
         auto_activate_package_mods: settings.auto_activate_package_mods.unwrap_or(true),
         append_package_mods: settings.append_package_mods.unwrap_or(false),
         close_launcher_on_game_start: settings.close_launcher_on_game_start.unwrap_or(false),
+        no_steam_mode: settings.no_steam_mode.unwrap_or(true),
         font_size: settings
             .font_size
             .as_deref()
@@ -472,6 +476,14 @@ fn set_close_launcher_on_game_start(
 ) -> Result<LauncherSettingsSnapshot, String> {
     let mut settings = read_settings(&app)?;
     settings.close_launcher_on_game_start = Some(enabled);
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
+}
+
+#[tauri::command]
+fn set_no_steam_mode(app: AppHandle, enabled: bool) -> Result<LauncherSettingsSnapshot, String> {
+    let mut settings = read_settings(&app)?;
+    settings.no_steam_mode = Some(enabled);
     write_settings(&app, &settings)?;
     get_launcher_settings(app)
 }
@@ -757,6 +769,7 @@ fn launch_game_inner(app: AppHandle) -> Result<(), String> {
     }
 
     let launch_script = selected_launch_script(&app)?;
+    let no_steam_mode = read_settings(&app)?.no_steam_mode.unwrap_or(true);
     let (launch_file, working_dir) = if launch_script.is_file() {
         let working_dir = launch_script
             .parent()
@@ -779,14 +792,25 @@ fn launch_game_inner(app: AppHandle) -> Result<(), String> {
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
     let mut command = if is_executable {
-        Command::new(&launch_file)
+        let mut command = Command::new(&launch_file);
+        if no_steam_mode {
+            command.arg("-nosteam");
+        }
+        command
     } else {
         let mut command = Command::new("cmd.exe");
+        let command_args = pz_optimization_launch_command(&launch_file, no_steam_mode)
+            .unwrap_or_else(|| {
+                if no_steam_mode {
+                    format!("\"{}\" -nosteam", launch_file.display())
+                } else {
+                    format!("\"{}\"", launch_file.display())
+                }
+            });
         #[cfg(windows)]
         {
-            let command_args = format!("\"{}\"", launch_file.display());
             command
-                .args(["/D", "/C"])
+                .args(["/D", "/S", "/C"])
                 .raw_arg(format!("\"{command_args}\""));
         }
         #[cfg(not(windows))]
@@ -801,6 +825,46 @@ fn launch_game_inner(app: AppHandle) -> Result<(), String> {
         .spawn()
         .map_err(|_| "Não foi possível iniciar o jogo pelo arquivo configurado.".to_string())?;
     Ok(())
+}
+
+fn pz_optimization_launch_command(launch_file: &Path, no_steam_mode: bool) -> Option<String> {
+    let script = fs::read_to_string(launch_file).ok()?;
+    let commands = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with("::")
+                && !line.to_ascii_lowercase().starts_with("rem ")
+                && !line.eq_ignore_ascii_case("@echo off")
+        })
+        .collect::<Vec<_>>();
+    let [line] = commands.as_slice() else {
+        return None;
+    };
+    let line_lowercase = line.to_ascii_lowercase();
+    if !line_lowercase.contains("pzopt-launch.cmd")
+        || !line_lowercase.contains("projectzomboid64.exe")
+        || !line_lowercase.contains("--")
+    {
+        return None;
+    }
+
+    let script_dir = launch_file.parent()?.to_string_lossy();
+    let script_dir = format!("{}\\", script_dir.trim_end_matches(['\\', '/']));
+    let mut command = line.replace("%~dp0", &script_dir);
+    let ends_with_no_steam = command
+        .trim_end()
+        .to_ascii_lowercase()
+        .ends_with("-nosteam");
+    if no_steam_mode && !ends_with_no_steam {
+        command.push_str(" -nosteam");
+    } else if !no_steam_mode && ends_with_no_steam {
+        let end = command.trim_end().len() - "-nosteam".len();
+        command.truncate(end);
+        command.truncate(command.trim_end().len());
+    }
+    Some(command)
 }
 
 fn status_for(app: &AppHandle, busy: bool) -> Result<LauncherStatus, String> {
@@ -3617,6 +3681,7 @@ pub fn run() {
             set_launcher_language,
             set_mod_activation_options,
             set_close_launcher_on_game_start,
+            set_no_steam_mode,
             set_launcher_font_size,
             close_launcher,
             set_mods_dir,

@@ -39,6 +39,7 @@ type LauncherSettings = {
   autoActivatePackageMods: boolean;
   appendPackageMods: boolean;
   closeLauncherOnGameStart: boolean;
+  noSteamMode: boolean;
 };
 
 type InstallProgress = {
@@ -200,6 +201,7 @@ function App() {
           autoActivatePackageMods: true,
           appendPackageMods: false,
           closeLauncherOnGameStart: false,
+          noSteamMode: true,
         }
       : null,
   );
@@ -694,6 +696,21 @@ function App() {
       });
       setLauncherSettings(settings);
       setMessage("Script padrão restaurado: Start-PZ-NoSteam.cmd na pasta do jogo.");
+      setMessageType("success");
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function saveNoSteamMode(enabled: boolean) {
+    setSettingsBusy(true);
+    try {
+      const settings = await invoke<LauncherSettings>("set_no_steam_mode", { enabled });
+      setLauncherSettings(settings);
+      setMessage(enabled ? "Modo noSteam ativado." : "Modo Steam ativado.");
       setMessageType("success");
     } catch (error) {
       setMessage(String(error));
@@ -1325,7 +1342,7 @@ function App() {
               className={`primary-button ${gameIsRunning ? "game-running-button" : ""}`}
               type="button"
               onClick={start}
-              disabled={!status || busy || launching || checkingPackageVersion || appUpdating || gameIsRunning || forceStoppingGame || previewMode}
+              disabled={!status || busy || launching || checkingPackageVersion || appUpdating || gameIsRunning || forceStoppingGame || settingsBusy || previewMode}
               aria-busy={busy || launching || checkingPackageVersion || appUpdating}
             >
               <span aria-live="polite">{t(buttonLabel)}</span>
@@ -1343,6 +1360,35 @@ function App() {
                 </svg>
               )}
             </button>
+            {page === "game" && status?.installed && (
+              <details className="launch-mode-control">
+                <summary
+                  className="launch-mode-button"
+                  aria-label={t("Configurações de inicialização")}
+                  title={t("Configurações de inicialização")}
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" />
+                    <path d="m19.4 13.5 1.1.9-1.1 1.9-1.4-.5a7.8 7.8 0 0 1-1.5.9l-.2 1.5h-2.2l-.4-1.4a7.8 7.8 0 0 1-1.7 0l-.8 1.2-1.9-1.1.5-1.4a7.8 7.8 0 0 1-.9-1.5l-1.5-.2v-2.2l1.4-.4a7.8 7.8 0 0 1 0-1.7l-1.2-.8 1.1-1.9 1.4.5a7.8 7.8 0 0 1 1.5-.9l.2-1.5h2.2l.4 1.4a7.8 7.8 0 0 1 1.7 0l.8-1.2 1.9 1.1-.5 1.4a7.8 7.8 0 0 1 .9 1.5l1.5.2v2.2l-1.4.4a7.8 7.8 0 0 1 0 1.7Z" />
+                  </svg>
+                </summary>
+                <div className="launch-mode-popover">
+                  <strong>{t("Modo de inicialização")}</strong>
+                  <label className="launch-mode-option">
+                    <input
+                      type="checkbox"
+                      checked={launcherSettings?.noSteamMode ?? true}
+                      onChange={(event) => void saveNoSteamMode(event.target.checked)}
+                      disabled={settingsBusy || busy || launching || appUpdating || gameIsRunning || previewMode}
+                    />
+                    <span>
+                      <b>{t("Modo noSteam")}</b>
+                      <small>{t("Iniciar o jogo sem Steam. Use o modo Steam para servidores Steam.")}</small>
+                    </span>
+                  </label>
+                </div>
+              </details>
+            )}
             {gameIsRunning && (
               <button
                 className="force-stop-button"

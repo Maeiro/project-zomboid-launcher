@@ -597,6 +597,23 @@ button:focus-visible {
   gap: 9px;
 }
 
+.launch-mode-control { position: relative; z-index: 2; flex: 0 0 auto; }
+.launch-mode-control > summary { list-style: none; }
+.launch-mode-control > summary::-webkit-details-marker { display: none; }
+.launch-mode-button { display: grid; width: 48px; height: 48px; place-items: center; border: 1px solid #46504a; border-radius: 3px; background: #171d1b; color: #c4cec5; cursor: pointer; transition: color 150ms ease, border-color 150ms ease, background-color 150ms ease; }
+.launch-mode-button:hover,
+.launch-mode-control[open] > .launch-mode-button { border-color: #788b7d; background: #222a26; color: #f0e8df; }
+.launch-mode-button:focus-visible { outline: 2px solid #d28462; outline-offset: 2px; }
+.launch-mode-button svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.5; }
+.launch-mode-popover { position: absolute; right: 0; bottom: calc(100% + 10px); z-index: 4; width: min(280px, calc(100vw - 36px)); padding: 13px; border: 1px solid #46504a; background: #1b211f; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42); animation: modal-arrive 160ms ease-out both; }
+.launch-mode-popover > strong { display: block; margin-bottom: 11px; color: #aab4ac; font-size: calc(10px * var(--font-scale)); font-weight: 600; }
+.launch-mode-option { display: flex; align-items: flex-start; gap: 9px; color: #e0e4de; cursor: pointer; }
+.launch-mode-option input { width: 15px; height: 15px; flex: 0 0 auto; margin: 1px 0 0; accent-color: #d47753; }
+.launch-mode-option span { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
+.launch-mode-option b { font-size: calc(11px * var(--font-scale)); font-weight: 600; }
+.launch-mode-option small { color: #9ca8a0; font-size: calc(9px * var(--font-scale)); line-height: 1.45; }
+.launch-mode-option input:disabled { cursor: default; }
+
 .primary-button {
   display: flex;
   min-height: 48px;
@@ -882,13 +899,19 @@ button:focus-visible {
 .mods-package-row .primary-button svg { width: 17px; height: 17px; }
 .mods-package-row .cancel-button { min-height: 40px; }
 
-.mods-controls { min-height: 38px; flex-wrap: wrap; }
+.mods-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(145px, 165px);
+  grid-template-areas: "search filter" "count remove";
+  gap: 8px;
+}
 .mod-search {
   display: flex;
-  min-width: 180px;
+  min-width: 0;
   min-height: 36px;
-  flex: 1;
+  grid-area: search;
   align-items: center;
+  width: 100%;
   gap: 8px;
   padding: 0 10px;
   border: 1px solid #343c38;
@@ -900,9 +923,9 @@ button:focus-visible {
 .mod-search input::placeholder { color: #8c9891; }
 .mod-search button { display: grid; padding: 3px; place-items: center; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
 .mod-search button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; }
-.mods-controls > select { min-height: 36px; min-width: 165px; padding: 0 9px; border: 1px solid #343c38; background: #121717; color: #e5e8e2; font-size: calc(10px * var(--font-scale)); }
+.mods-controls > select { grid-area: filter; width: 100%; min-height: 36px; min-width: 0; padding: 0 9px; border: 1px solid #343c38; background: #121717; color: #e5e8e2; font-size: calc(10px * var(--font-scale)); }
 .mods-controls > select:disabled { opacity: 0.65; }
-.mods-result-count { color: var(--muted); font-size: calc(10px * var(--font-scale)); white-space: nowrap; }
+.mods-result-count { grid-area: count; min-width: 0; color: var(--muted); font-size: calc(10px * var(--font-scale)); line-height: 1.4; overflow-wrap: anywhere; }
 .remove-selected-button,
 .remove-confirm-button {
   display: inline-flex;
@@ -919,6 +942,7 @@ button:focus-visible {
   font-weight: 600;
   white-space: nowrap;
 }
+.remove-selected-button { grid-area: remove; width: 100%; min-width: 0; }
 .remove-selected-button svg,
 .remove-confirm-button svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.5; }
 .remove-selected-button:disabled,
@@ -1132,12 +1156,15 @@ button:focus-visible {
   .force-stop-modal .modal-actions button { width: 100%; }
   .installation-action-modal .modal-actions { flex-direction: column-reverse; }
   .installation-action-modal .modal-actions button { width: 100%; }
-  .mods-controls > select { flex: 0 0 145px; }
-  .mods-result-count { order: 3; flex: 1 1 100%; text-align: left; white-space: normal; }
-  .remove-selected-button { flex: 1 0 auto; }
+  .mods-controls { grid-template-columns: minmax(0, 1fr) minmax(145px, 165px); }
+  .mods-result-count { text-align: left; white-space: normal; }
   .installed-mod-card { grid-template-columns: 18px 34px minmax(0, 1fr); align-items: start; gap: 8px; }
   .installed-mod-card input { margin-top: 5px; }
   .installed-mod-thumbnail { width: 34px; height: 34px; }
+}
+
+@media (max-width: 600px) {
+  .mods-controls { grid-template-columns: minmax(0, 1fr); grid-template-areas: "search" "filter" "count" "remove"; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1151,7 +1178,8 @@ button:focus-visible {
   }
 
   .modal-backdrop,
-  .message {
+  .message,
+  .launch-mode-popover {
     animation: none;
   }
 
