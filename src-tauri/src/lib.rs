@@ -309,12 +309,12 @@ fn get_status(
 
 #[tauri::command]
 fn get_running_game_processes(app: AppHandle) -> Result<Vec<GameProcess>, String> {
-    running_game_processes(&selected_install_dir(&app)?)
+    running_game_processes(&game_process_search_dir(&app)?)
 }
 
 #[tauri::command]
 fn force_stop_game(app: AppHandle) -> Result<usize, String> {
-    let install_dir = selected_install_dir(&app)?;
+    let install_dir = game_process_search_dir(&app)?;
     let processes = running_game_processes(&install_dir)?;
     let mut stopped = 0;
 
@@ -420,7 +420,9 @@ fn open_configured_folder(app: AppHandle, folder: String) -> Result<(), String> 
 fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, String> {
     let settings = read_settings(&app)?;
     let install_dir = selected_install_dir(&app)?;
-    let launch_integrations = detect_launch_integrations(&install_dir);
+    let integrations_dir = steam_game_install_dir_for_settings(&settings)
+        .unwrap_or_else(|| install_dir.clone());
+    let launch_integrations = detect_launch_integrations(&integrations_dir);
     let launch_script = settings.launch_script.clone().unwrap_or_else(|| {
         install_dir
             .join("Start-PZ-NoSteam.cmd")
@@ -806,26 +808,33 @@ fn launch_game(app: AppHandle, control: State<'_, InstallControl>) -> Result<(),
 }
 
 fn launch_game_inner(app: AppHandle) -> Result<(), String> {
+    let settings = read_settings(&app)?;
+    let no_steam_mode = settings.no_steam_mode.unwrap_or(true);
+    if settings.launch_via_steam.unwrap_or(false) {
+        if !running_game_processes(&game_process_search_dir(&app)?)?.is_empty() {
+            return Err("O Project Zomboid já está em execução.".into());
+        }
+        #[cfg(windows)]
+        {
+            if let Some(install_dir) = steam_game_install_dir()
+                .or_else(|| selected_install_dir(&app).ok().filter(|path| is_game_install(path)))
+            {
+                let integrations = detect_launch_integrations(&install_dir);
+                let enabled = settings
+                    .launch_integrations_enabled
+                    .unwrap_or_else(|| integrations.any());
+                prepare_steam_launch_options(&install_dir, integrations, enabled, no_steam_mode)?;
+            }
+        }
+        return launch_via_steam(no_steam_mode);
+    }
+
     let install_dir = selected_install_dir(&app)?;
     if !is_game_install(&install_dir) {
         return Err("A instalação do jogo não foi encontrada. Instale o jogo novamente.".into());
     }
     if !running_game_processes(&install_dir)?.is_empty() {
         return Err("O Project Zomboid já está em execução.".into());
-    }
-
-    let settings = read_settings(&app)?;
-    let no_steam_mode = settings.no_steam_mode.unwrap_or(true);
-    if settings.launch_via_steam.unwrap_or(false) {
-        #[cfg(windows)]
-        {
-            let integrations = detect_launch_integrations(&install_dir);
-            let enabled = settings
-                .launch_integrations_enabled
-                .unwrap_or_else(|| integrations.any());
-            prepare_steam_launch_options(&install_dir, integrations, enabled, no_steam_mode)?;
-        }
-        return launch_via_steam(no_steam_mode);
     }
 
     let launch_script = selected_launch_script(&app)?;
@@ -1375,6 +1384,55 @@ fn steam_install_dir() -> Result<PathBuf, String> {
         .into_iter()
         .find(|candidate| candidate.join("steam.exe").is_file())
         .ok_or_else(|| "Não foi possível localizar a instalação da Steam.".into())
+}
+
+#[cfg(windows)]
+fn steam_game_install_dir() -> Option<PathBuf> {
+    let steam_root = steam_install_dir().ok()?;
+    let library_file = steam_root.join("steamapps").join("libraryfolders.vdf");
+    let library_text = fs::read_to_string(library_file).unwrap_or_default();
+    let path_regex = Regex::new(r#"(?m)^\s*"path"\s+"((?:\\.|[^"])*)""#).ok()?;
+    let mut libraries = vec![steam_root];
+    libraries.extend(path_regex.captures_iter(&library_text).filter_map(|capture| {
+        capture
+            .get(1)
+            .map(|path| PathBuf::from(decode_vdf_string(path.as_str())))
+    }));
+
+    let install_dir_regex = Regex::new(r#"(?m)^\s*"installdir"\s+"([^"]+)""#).ok()?;
+    libraries.into_iter().find_map(|library| {
+        let manifest = library.join("steamapps").join("appmanifest_108600.acf");
+        let manifest_text = fs::read_to_string(manifest).ok()?;
+        let install_dir = install_dir_regex
+            .captures(&manifest_text)?
+            .get(1)?
+            .as_str();
+        let path = library.join("steamapps").join("common").join(install_dir);
+        is_game_install(&path).then_some(path)
+    })
+}
+
+fn steam_game_install_dir_for_settings(settings: &Settings) -> Option<PathBuf> {
+    if !settings.launch_via_steam.unwrap_or(false) {
+        return None;
+    }
+
+    #[cfg(windows)]
+    return steam_game_install_dir();
+
+    #[cfg(not(windows))]
+    None
+}
+
+fn game_process_search_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let settings = read_settings(app)?;
+        if let Some(install_dir) = steam_game_install_dir_for_settings(&settings) {
+            return Ok(install_dir);
+        }
+    }
+    selected_install_dir(app)
 }
 
 #[cfg(windows)]

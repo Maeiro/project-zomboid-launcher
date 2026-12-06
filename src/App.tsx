@@ -886,6 +886,11 @@ function App() {
       return;
     }
 
+    if (launcherSettings?.launchViaSteam) {
+      await launchInstalledGame();
+      return;
+    }
+
     setOperation("game");
     setCancelling(false);
     setProgress({ stage: "downloading", completed: 0, total: 0 });
@@ -1032,6 +1037,7 @@ function App() {
 
   const busy = operation !== null;
   const displayedInstallDir = status?.installDir ? displayPath(status.installDir) : null;
+  const canLaunchGame = Boolean(status?.installed || launcherSettings?.launchViaSteam);
   const appUpdating = appUpdateState === "checking" || appUpdateState === "installing" || appUpdateState === "restarting";
   const appUpdateLabel = appUpdateState === "checking"
     ? t("Verificando atualizações...")
@@ -1104,12 +1110,12 @@ function App() {
       ? "Verificando o jogo..."
       : gameProcessState === "unavailable"
         ? "Não foi possível verificar o jogo"
-        : status?.installed ? "Pronto para jogar" : "Instale o jogo";
+        : canLaunchGame ? "Pronto para jogar" : "Instale o jogo";
   const launchStateClass = gameProcessState === "running"
     ? "running"
     : gameProcessState === "unavailable"
       ? "unavailable"
-      : gameProcessState === "notRunning" && status?.installed ? "ready" : "";
+      : gameProcessState === "notRunning" && canLaunchGame ? "ready" : "";
   const buttonLabel = gameIsRunning
     ? "Jogo em execução"
     : launching
@@ -1128,7 +1134,7 @@ function App() {
           : "Baixando..."
       : page === "mods"
         ? "Instalar / atualizar mods"
-        : status?.installed
+        : canLaunchGame
           ? "Jogar agora"
           : "Instalar jogo";
 
@@ -1462,10 +1468,10 @@ function App() {
               {launching || operation === "mods" || (checkingPackageVersion && page === "game" && status?.installed) ? (
                 <span className="button-spinner" aria-hidden="true" />
               ) : (
-                status?.installed ? gameIsRunning ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" /> : <DownloadIcon aria-hidden="true" />
+                canLaunchGame ? gameIsRunning ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" /> : <DownloadIcon aria-hidden="true" />
               )}
             </button>
-            {page === "game" && status?.installed && (
+            {page === "game" && (
               <details
                 ref={launchModeControlRef}
                 className="launch-mode-control"
@@ -1608,7 +1614,7 @@ function App() {
             )}
           </div>
 
-          {!status?.installed && !busy && (
+          {!status?.installed && !launcherSettings?.launchViaSteam && !busy && (
             <p className="storage-note">{t("O espaço livre é verificado antes da instalação.")}</p>
           )}
         </section>
