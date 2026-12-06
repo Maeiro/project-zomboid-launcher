@@ -974,10 +974,6 @@ fn prepare_steam_launch_options(
     if current == desired {
         return Ok(());
     }
-    if steam_client_is_running()? {
-        return Err("Mantenha a Steam fechada e clique em Jogar no launcher. Ele sincronizará as opções e abrirá a Steam automaticamente.".into());
-    }
-
     let updated = set_vdf_launch_options(&config, &desired)?;
     replace_local_config(&config_path, updated.as_bytes())
 }
