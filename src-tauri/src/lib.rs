@@ -56,6 +56,8 @@ pub struct InstallControl {
 struct Settings {
     install_dir: Option<String>,
     #[serde(default)]
+    steam_install_dir: Option<String>,
+    #[serde(default)]
     mods_dir: Option<String>,
     #[serde(default)]
     language: Option<String>,
@@ -106,6 +108,8 @@ struct GameProcess {
 #[serde(rename_all = "camelCase")]
 struct LauncherSettingsSnapshot {
     language: String,
+    steam_install_dir: Option<String>,
+    custom_steam_install_dir: bool,
     mods_dir: String,
     custom_mods_dir: bool,
     launch_script: String,
@@ -420,9 +424,24 @@ fn open_configured_folder(app: AppHandle, folder: String) -> Result<(), String> 
 fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, String> {
     let settings = read_settings(&app)?;
     let install_dir = selected_install_dir(&app)?;
-    let integrations_dir = steam_game_install_dir_for_settings(&settings)
-        .unwrap_or_else(|| install_dir.clone());
-    let launch_integrations = detect_launch_integrations(&integrations_dir);
+    #[cfg(windows)]
+    let detected_steam_install_dir =
+        steam_game_install_dir().map(|path| path.to_string_lossy().into_owned());
+    #[cfg(not(windows))]
+    let detected_steam_install_dir = None;
+    let steam_install_dir = settings
+        .steam_install_dir
+        .clone()
+        .or(detected_steam_install_dir);
+    let integrations_dir = if settings.launch_via_steam.unwrap_or(false) {
+        steam_game_install_dir_for_settings(&settings)
+    } else {
+        Some(install_dir.clone())
+    };
+    let launch_integrations = integrations_dir
+        .as_deref()
+        .map(detect_launch_integrations)
+        .unwrap_or_default();
     let launch_script = settings.launch_script.clone().unwrap_or_else(|| {
         install_dir
             .join("Start-PZ-NoSteam.cmd")
@@ -437,6 +456,8 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
             .filter(|language| matches!(*language, "en" | "pt-BR"))
             .unwrap_or("en")
             .to_string(),
+        steam_install_dir,
+        custom_steam_install_dir: settings.steam_install_dir.is_some(),
         mods_dir: user_mods_dir(&app)?.to_string_lossy().into_owned(),
         custom_mods_dir: settings.mods_dir.is_some(),
         launch_script,
@@ -563,6 +584,19 @@ fn set_mods_dir(
 ) -> Result<LauncherSettingsSnapshot, String> {
     let mut settings = read_settings(&app)?;
     settings.mods_dir = mods_dir.map(|path| validate_mods_dir(&path)).transpose()?;
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
+}
+
+#[tauri::command]
+fn set_steam_install_dir(
+    app: AppHandle,
+    steam_install_dir: Option<String>,
+) -> Result<LauncherSettingsSnapshot, String> {
+    let mut settings = read_settings(&app)?;
+    settings.steam_install_dir = steam_install_dir
+        .map(|path| validate_steam_install_dir(&path))
+        .transpose()?;
     write_settings(&app, &settings)?;
     get_launcher_settings(app)
 }
@@ -797,39 +831,52 @@ fn cancel_install(control: State<'_, InstallControl>) {
 }
 
 #[tauri::command]
-fn launch_game(app: AppHandle, control: State<'_, InstallControl>) -> Result<(), String> {
+async fn launch_game(
+    app: AppHandle,
+    control: State<'_, InstallControl>,
+    restart_steam: Option<bool>,
+) -> Result<(), String> {
     if control.busy.swap(true, Ordering::AcqRel) {
         return Err("Aguarde a operação atual terminar.".into());
     }
 
-    let result = launch_game_inner(app);
+    let result = tokio::task::spawn_blocking(move || {
+        launch_game_inner(app, restart_steam.unwrap_or(false))
+    })
+    .await
+    .map_err(|_| "Não foi possível iniciar o jogo.".to_string());
     control.busy.store(false, Ordering::Release);
-    result
+    result?
 }
 
-fn launch_game_inner(app: AppHandle) -> Result<(), String> {
+fn launch_game_inner(app: AppHandle, restart_steam: bool) -> Result<(), String> {
+    #[cfg(not(windows))]
+    let _ = restart_steam;
     let settings = read_settings(&app)?;
     let no_steam_mode = settings.no_steam_mode.unwrap_or(true);
-    if settings.launch_via_steam.unwrap_or(false) {
-        if !running_game_processes(&game_process_search_dir(&app)?)?.is_empty() {
+    let use_steam = settings.launch_via_steam.unwrap_or(false);
+    let install_dir = if use_steam {
+        game_process_search_dir(&app)?
+    } else {
+        selected_install_dir(&app)?
+    };
+    if use_steam {
+        if !running_game_processes(&install_dir)?.is_empty() {
             return Err("O Project Zomboid já está em execução.".into());
         }
         #[cfg(windows)]
         {
-            if let Some(install_dir) = steam_game_install_dir()
-                .or_else(|| selected_install_dir(&app).ok().filter(|path| is_game_install(path)))
-            {
-                let integrations = detect_launch_integrations(&install_dir);
-                let enabled = settings
-                    .launch_integrations_enabled
-                    .unwrap_or_else(|| integrations.any());
-                prepare_steam_launch_options(&install_dir, integrations, enabled, no_steam_mode)?;
-            }
+            let integrations = detect_launch_integrations(&install_dir);
+            let enabled = settings
+                .launch_integrations_enabled
+                .unwrap_or_else(|| integrations.any());
+            prepare_steam_launch_options(
+                &install_dir, integrations, enabled, no_steam_mode, restart_steam,
+            )?;
         }
         return launch_via_steam(no_steam_mode);
     }
 
-    let install_dir = selected_install_dir(&app)?;
     if !is_game_install(&install_dir) {
         return Err("A instalação do jogo não foi encontrada. Instale o jogo novamente.".into());
     }
@@ -896,11 +943,6 @@ fn launch_game_inner(app: AppHandle) -> Result<(), String> {
 }
 
 fn launch_via_steam(no_steam_mode: bool) -> Result<(), String> {
-    #[cfg(windows)]
-    let launch_url = {
-        let _ = no_steam_mode;
-        "steam://rungameid/108600"
-    };
     #[cfg(not(windows))]
     let launch_url = if no_steam_mode {
         "steam://run/108600//-nosteam/"
@@ -910,20 +952,14 @@ fn launch_via_steam(no_steam_mode: bool) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        let mut command = Command::new("cmd.exe");
-        command
-            .args(["/D", "/S", "/C"])
-            .raw_arg(format!("start \"\" \"{launch_url}\""));
+        let _ = no_steam_mode;
+        let steam_dir = steam_install_dir()?;
+        let mut command = Command::new(steam_dir.join("steam.exe"));
+        command.args(["-applaunch", "108600"]).current_dir(steam_dir);
         command.creation_flags(0x08000000);
-        let status = command
-            .status()
+        command
+            .spawn()
             .map_err(|_| "Não foi possível abrir o Project Zomboid pela Steam. Verifique se a Steam está instalada.".to_string())?;
-        if !status.success() {
-            return Err(
-                "Não foi possível abrir o Project Zomboid pela Steam. Verifique se a Steam está instalada."
-                    .into(),
-            );
-        }
         Ok(())
     }
 
@@ -959,6 +995,7 @@ fn prepare_steam_launch_options(
     integrations: LaunchIntegrationDetection,
     enabled: bool,
     no_steam_mode: bool,
+    restart_steam: bool,
 ) -> Result<(), String> {
     let config_path = steam_local_config_path()?;
     let config = fs::read_to_string(&config_path)
@@ -974,8 +1011,47 @@ fn prepare_steam_launch_options(
     if current == desired {
         return Ok(());
     }
+    if steam_client_is_running()? {
+        if !restart_steam {
+            return Err("steamRestartRequired".into());
+        }
+        shutdown_steam_for_launch_options()?;
+    }
+    // Steam flushes its cached settings on exit, so read the file again after shutdown.
+    let config = fs::read_to_string(&config_path)
+        .map_err(|_| "Não foi possível ler as opções de inicialização da Steam.".to_string())?;
+    let current = vdf_launch_options(&config)?;
+    let desired = compose_steam_launch_options(
+        &current, install_dir, integrations, enabled, no_steam_mode,
+    )?;
     let updated = set_vdf_launch_options(&config, &desired)?;
-    replace_local_config(&config_path, updated.as_bytes())
+    if steam_client_is_running()? {
+        return Err("A Steam foi reaberta antes de salvar as opções. Tente novamente.".into());
+    }
+    replace_local_config(&config_path, updated.as_bytes())?;
+    let saved = fs::read_to_string(&config_path)
+        .map_err(|_| "Não foi possível ler as opções de inicialização da Steam.".to_string())?;
+    if vdf_launch_options(&saved)? != desired {
+        return Err("Não foi possível atualizar as opções de inicialização da Steam.".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn shutdown_steam_for_launch_options() -> Result<(), String> {
+    Command::new(steam_install_dir()?.join("steam.exe"))
+        .arg("-shutdown")
+        .creation_flags(0x08000000)
+        .spawn()
+        .map_err(|_| "Não foi possível fechar a Steam. Feche-a e tente novamente.".to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while steam_client_is_running()? {
+        if Instant::now() >= deadline {
+            return Err("A Steam não terminou de fechar. Feche-a e tente novamente.".into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1414,7 +1490,13 @@ fn steam_game_install_dir_for_settings(settings: &Settings) -> Option<PathBuf> {
     }
 
     #[cfg(windows)]
-    return steam_game_install_dir();
+    {
+        if let Some(path) = &settings.steam_install_dir {
+            let path = PathBuf::from(path);
+            return is_game_install(&path).then_some(path);
+        }
+        return steam_game_install_dir();
+    }
 
     #[cfg(not(windows))]
     None
@@ -1424,8 +1506,10 @@ fn game_process_search_dir(app: &AppHandle) -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
         let settings = read_settings(app)?;
-        if let Some(install_dir) = steam_game_install_dir_for_settings(&settings) {
-            return Ok(install_dir);
+        if settings.launch_via_steam.unwrap_or(false) {
+            return steam_game_install_dir_for_settings(&settings).ok_or_else(|| {
+                "Não foi possível localizar a instalação do Project Zomboid na Steam. Escolha a pasta nas configurações.".into()
+            });
         }
     }
     selected_install_dir(app)
@@ -2470,6 +2554,14 @@ fn is_game_install(path: &Path) -> bool {
     path.join("ProjectZomboid64.exe").is_file()
         && path.join("projectzomboid.jar").is_file()
         && path.join("jre64").is_dir()
+}
+
+fn validate_steam_install_dir(path: &str) -> Result<String, String> {
+    let path = PathBuf::from(path);
+    if !path.is_absolute() || !is_game_install(&path) {
+        return Err("Escolha a pasta válida da instalação Steam do Project Zomboid.".into());
+    }
+    Ok(path.to_string_lossy().into_owned())
 }
 
 fn move_game_installation_inner(
@@ -4441,6 +4533,7 @@ pub fn run() {
             set_launcher_font_size,
             close_launcher,
             set_mods_dir,
+            set_steam_install_dir,
             set_launch_script,
             set_game_archive_url,
             set_mods_folder_url,
@@ -4465,6 +4558,33 @@ pub fn run() {
 mod tests {
     use super::*;
     use zip::{AesMode, write::SimpleFileOptions};
+
+    #[cfg(windows)]
+    #[test]
+    fn steam_disabled_integrations_remove_stale_local_wrapper() {
+        let old = r#""C:\WINDOWS\System32\conhost.exe" --headless "C:\Users\Maeiro\Games\ProjectZomboid\pzopt-launch.cmd" %command% -agentlib:zbNative -- -nosteam"#;
+        let integrations = LaunchIntegrationDetection {
+            pz_optimization: true,
+            zombie_buddy: true,
+        };
+        let path = Path::new(r"D:\SteamLibrary\steamapps\common\ProjectZomboid");
+        assert_eq!(compose_steam_launch_options(old, path, integrations, false, false).unwrap(), "");
+        assert_eq!(compose_steam_launch_options(&format!("{old} -debug"), path, integrations, false, false).unwrap(), "-debug");
+        let enabled = compose_steam_launch_options(old, path, integrations, true, false).unwrap();
+        assert!(enabled.contains(r"D:\SteamLibrary\steamapps\common\ProjectZomboid\pzopt-launch.cmd"));
+        assert!(!enabled.contains(r"C:\Users\Maeiro\Games"));
+        assert!(!enabled.contains("-nosteam"));
+        assert!(enabled.ends_with("-agentlib:zbNative --"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn steam_clearing_launch_options_preserves_other_app_settings() {
+        let config = "\"UserLocalConfigStore\"\n{\n\"Software\"\n{\n\"Valve\"\n{\n\"Steam\"\n{\n\"apps\"\n{\n\"108600\"\n{\n\"LaunchOptions\" \"old wrapper\"\n\"LastPlayed\" \"123\"\n}\n\"730\"\n{\n\"LaunchOptions\" \"-debug\"\n}\n}\n}\n}\n}\n}\n";
+        let updated = set_vdf_launch_options(config, "").unwrap();
+        assert_eq!(vdf_launch_options(&updated).unwrap(), "");
+        assert_eq!(updated, config.replace("\"old wrapper\"", "\"\""));
+    }
 
     #[test]
     fn drive_confirmation_form_keeps_the_file_identity() {

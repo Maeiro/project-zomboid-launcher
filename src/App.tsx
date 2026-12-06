@@ -52,6 +52,8 @@ type FontSize = "compact" | "standard" | "large";
 type LauncherSettings = {
   language: Language;
   fontSize: FontSize;
+  steamInstallDir: string | null;
+  customSteamInstallDir: boolean;
   modsDir: string;
   customModsDir: boolean;
   launchScript: string;
@@ -218,6 +220,8 @@ function App() {
       ? {
           language: "en",
           fontSize: "compact",
+          steamInstallDir: "D:\\SteamLibrary\\steamapps\\common\\ProjectZomboid",
+          customSteamInstallDir: true,
           modsDir: "C:\\Users\\Usuario\\Zomboid\\mods",
           customModsDir: false,
           launchScript: "C:\\Users\\Usuario\\Games\\ProjectZomboid\\Start-PZ-NoSteam.cmd",
@@ -246,6 +250,7 @@ function App() {
   const [gameProcesses, setGameProcesses] = useState<GameProcess[]>([]);
   const [gameProcessState, setGameProcessState] = useState<GameProcessState>(previewMode ? "notRunning" : "checking");
   const [showForceStopConfirmation, setShowForceStopConfirmation] = useState(false);
+  const [showSteamRestartConfirmation, setShowSteamRestartConfirmation] = useState(false);
   const [forceStoppingGame, setForceStoppingGame] = useState(false);
   const gameProcessCheckInFlight = useRef<Promise<void> | null>(null);
   const lastObservedGameRunning = useRef<boolean | null>(null);
@@ -648,6 +653,46 @@ function App() {
     }
   }
 
+  async function chooseSteamGameFolder() {
+    setSettingsBusy(true);
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: t("Escolha a pasta da instalação Steam do Project Zomboid"),
+      });
+      if (!selected || Array.isArray(selected)) return;
+      const settings = await invoke<LauncherSettings>("set_steam_install_dir", {
+        steamInstallDir: selected,
+      });
+      setLauncherSettings(settings);
+      setMessage("Pasta da instalação Steam atualizada.");
+      setMessageType("success");
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function useAutomaticSteamGameFolder() {
+    setSettingsBusy(true);
+    try {
+      const settings = await invoke<LauncherSettings>("set_steam_install_dir", {
+        steamInstallDir: null,
+      });
+      setLauncherSettings(settings);
+      setMessage("A detecção automática da instalação Steam foi restaurada.");
+      setMessageType("success");
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
   async function moveGameInstallation(destinationParent: string): Promise<boolean> {
     if (previewMode) return false;
 
@@ -852,16 +897,20 @@ function App() {
     }
   }
 
-  async function launchInstalledGame() {
+  async function launchInstalledGame(restartSteam = false) {
     const startedAt = Date.now();
     setLaunching(true);
     try {
-      await invoke("launch_game");
+      await invoke("launch_game", { restartSteam });
       const remaining = 5000 - (Date.now() - startedAt);
       if (remaining > 0) {
         await new Promise<void>((resolve) => window.setTimeout(resolve, remaining));
       }
     } catch (error) {
+      if (String(error) === "steamRestartRequired") {
+        setShowSteamRestartConfirmation(true);
+        return;
+      }
       setMessage(String(error));
       setMessageType("error");
     } finally {
@@ -1349,6 +1398,8 @@ function App() {
             disabled={busy || launching || appUpdating || settingsBusy || previewMode}
             onClearMessage={() => setMessage("")}
             onChooseGameFolder={chooseFolder}
+            onChooseSteamGameFolder={chooseSteamGameFolder}
+            onUseAutomaticSteamGameFolder={useAutomaticSteamGameFolder}
             onMoveGameInstallation={moveGameInstallation}
             onDeleteGameInstallation={deleteGameInstallation}
             onChooseModsFolder={chooseModsFolder}
@@ -1572,7 +1623,7 @@ function App() {
                             {t("Detected in game folder:")} {[
                               launcherSettings.pzOptimizationDetected ? "PZ Optimization" : null,
                               launcherSettings.zombieBuddyDetected ? "ZombieBuddy" : null,
-                          ].filter(Boolean).join(" + ")}. {t("Steam uses saved launch options for PZOpt, ZombieBuddy, and noSteam. Close Steam once to sync changes; later launches work while Steam is open.")}
+                          ].filter(Boolean).join(" + ")}. {t("A Steam será reiniciada com sua confirmação quando as opções de inicialização precisarem mudar.")}
                           </>
                         ) : (
                           t("No PZOpt or ZombieBuddy files were detected in the game folder.")
@@ -1652,6 +1703,25 @@ function App() {
           </section>
         </div>
       )}
+      {showSteamRestartConfirmation && (
+        <div className="modal-backdrop">
+          <section className="outdated-package-modal" role="dialog" aria-modal="true" aria-labelledby="steam-restart-title">
+            <h2 id="steam-restart-title">{t("Reiniciar a Steam para aplicar as opções?")}</h2>
+            <p>{t("A Steam precisa reiniciar para usar as opções selecionadas. O launcher fechará a Steam normalmente, salvará as opções e abrirá o jogo. Finalize outros jogos e aguarde os downloads antes de continuar.")}</p>
+            <div className="modal-actions">
+              <button className="folder-button" type="button" onClick={() => setShowSteamRestartConfirmation(false)}>
+                {t("Cancelar")}
+              </button>
+              <button className="primary-button update-before-play-button" type="button" onClick={() => {
+                setShowSteamRestartConfirmation(false);
+                void launchInstalledGame(true);
+              }}>
+                {t("Reiniciar Steam e jogar")}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
       {showForceStopConfirmation && (
         <div className="modal-backdrop">
           <section
@@ -1704,6 +1774,8 @@ type SettingsPageProps = {
   disabled: boolean;
   onClearMessage: () => void;
   onChooseGameFolder: () => void;
+  onChooseSteamGameFolder: () => void;
+  onUseAutomaticSteamGameFolder: () => void;
   onMoveGameInstallation: (destinationParent: string) => Promise<boolean>;
   onDeleteGameInstallation: () => Promise<boolean>;
   onChooseModsFolder: () => void;
@@ -1730,6 +1802,8 @@ function SettingsPage({
   disabled,
   onClearMessage,
   onChooseGameFolder,
+  onChooseSteamGameFolder,
+  onUseAutomaticSteamGameFolder,
   onMoveGameInstallation,
   onDeleteGameInstallation,
   onChooseModsFolder,
@@ -1841,16 +1915,44 @@ function SettingsPage({
         <span className="settings-icon" aria-hidden="true"><HardDrive /></span>
         <div className="settings-copy">
           <div className="settings-title-row">
-            <h2>{t("Arquivos do jogo")}</h2>
-            <span className="settings-badge">{t("Instalação")}</span>
+            <h2>{t("Instalação local")}</h2>
+            <span className="settings-badge">{t("Arquivo local")}</span>
           </div>
-          <p>{t("O jogo, o download e os arquivos temporários usam a unidade desta pasta.")}</p>
+          <p>{t("Usada para iniciar pelo arquivo local e como destino do pacote do jogo.")}</p>
           {gameRunning && <p>{t("A pasta do jogo não pode ser alterada enquanto ele estiver aberto.")}</p>}
           <strong title={installDir ?? undefined}>{installDir ?? t("Carregando pasta do jogo…")}</strong>
         </div>
         <button className="folder-button settings-action" type="button" onClick={onChooseGameFolder} disabled={controlsDisabled || gameRunning}>
           {t("Alterar pasta")}
         </button>
+      </div>
+
+      <div className="settings-row">
+        <span className="settings-icon" aria-hidden="true"><OpenFolderIcon /></span>
+        <div className="settings-copy">
+          <div className="settings-title-row">
+            <h2>{t("Instalação Steam")}</h2>
+            <span className="settings-badge">
+              {t(settings?.customSteamInstallDir ? "Pasta personalizada" : "Detecção automática")}
+            </span>
+          </div>
+          <p>{t("Usada ao iniciar pela Steam. Se a detecção falhar, selecione a pasta que contém ProjectZomboid64.exe.")}</p>
+          <strong title={settings?.steamInstallDir ? displayPath(settings.steamInstallDir) : undefined}>
+            {settings?.steamInstallDir
+              ? displayPath(settings.steamInstallDir)
+              : t("Instalação Steam não encontrada. Escolha a pasta do jogo.")}
+          </strong>
+        </div>
+        <div className="settings-actions">
+          <button className="folder-button settings-action" type="button" onClick={onChooseSteamGameFolder} disabled={controlsDisabled || gameRunning}>
+            {t("Escolher pasta")}
+          </button>
+          {settings?.customSteamInstallDir && (
+            <button className="settings-reset" type="button" onClick={onUseAutomaticSteamGameFolder} disabled={controlsDisabled || gameRunning}>
+              {t("Detectar automaticamente")}
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="settings-row installation-management-row">
