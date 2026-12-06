@@ -1,9 +1,32 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { check, type Update as TauriUpdate } from "@tauri-apps/plugin-updater";
-import { Settings } from "lucide-react";
+import { createPortal } from "react-dom";
+import {
+  ArrowRight,
+  CircleAlert,
+  CircleArrowUp,
+  CircleCheck,
+  CircleX,
+  Download as DownloadIcon,
+  FileCode2 as ScriptIcon,
+  Folder as FolderIcon,
+  FolderCog,
+  FolderOpen as OpenFolderIcon,
+  HardDrive,
+  Info,
+  Package,
+  Pause,
+  Play,
+  RefreshCw as RefreshIcon,
+  Search as SearchIcon,
+  Settings,
+  Trash2 as TrashIcon,
+  TriangleAlert,
+  X as CloseIcon,
+} from "lucide-react";
 import { translate, type Language, type TranslationValues } from "./i18n";
 import heroImage from "./assets/pz-hero.webp";
 import logoImage from "./assets/pz-logo.png";
@@ -41,6 +64,10 @@ type LauncherSettings = {
   appendPackageMods: boolean;
   closeLauncherOnGameStart: boolean;
   noSteamMode: boolean;
+  launchViaSteam: boolean;
+  launchIntegrationsEnabled: boolean;
+  pzOptimizationDetected: boolean;
+  zombieBuddyDetected: boolean;
 };
 
 type InstallProgress = {
@@ -190,7 +217,7 @@ function App() {
     previewMode
       ? {
           language: "en",
-          fontSize: "standard",
+          fontSize: "compact",
           modsDir: "C:\\Users\\Usuario\\Zomboid\\mods",
           customModsDir: false,
           launchScript: "C:\\Users\\Usuario\\Games\\ProjectZomboid\\Start-PZ-NoSteam.cmd",
@@ -203,10 +230,18 @@ function App() {
           appendPackageMods: false,
           closeLauncherOnGameStart: false,
           noSteamMode: true,
+          launchViaSteam: false,
+          launchIntegrationsEnabled: false,
+          pzOptimizationDetected: false,
+          zombieBuddyDetected: false,
         }
       : null,
   );
   const [settingsBusy, setSettingsBusy] = useState(false);
+  const [launchPopoverStyle, setLaunchPopoverStyle] = useState<CSSProperties>();
+  const [launchPopoverOpen, setLaunchPopoverOpen] = useState(false);
+  const launchModeControlRef = useRef<HTMLDetailsElement>(null);
+  const launchPopoverRef = useRef<HTMLDivElement>(null);
   const [installationAction, setInstallationAction] = useState<InstallationAction>(null);
   const [gameProcesses, setGameProcesses] = useState<GameProcess[]>([]);
   const [gameProcessState, setGameProcessState] = useState<GameProcessState>(previewMode ? "notRunning" : "checking");
@@ -239,6 +274,54 @@ function App() {
   const [message, setMessage] = useState("");
   const [messageType, setMessageType] = useState<"error" | "success" | "warning">("success");
   const gameIsRunning = gameProcesses.length > 0 || gameProcessState === "running";
+
+  function positionLaunchPopover(control: HTMLDetailsElement) {
+    const summary = control.querySelector("summary");
+    const popover = launchPopoverRef.current;
+    if (!summary || !popover) return;
+
+    const anchor = summary.getBoundingClientRect();
+    const availableAbove = Math.max(0, anchor.top - 22);
+    const availableBelow = Math.max(0, window.innerHeight - anchor.bottom - 22);
+    const naturalHeight = popover.scrollHeight;
+    const placeAbove = availableAbove >= naturalHeight || availableAbove >= availableBelow;
+    const availableSpace = placeAbove ? availableAbove : availableBelow;
+    const maxHeight = Math.min(window.innerHeight - 24, Math.max(120, availableSpace));
+    const height = Math.min(naturalHeight, maxHeight);
+    const top = placeAbove
+      ? Math.max(12, anchor.top - height - 10)
+      : Math.min(window.innerHeight - height - 12, anchor.bottom + 10);
+
+    setLaunchPopoverStyle({
+      position: "fixed",
+      top,
+      right: Math.max(
+        12,
+        Math.min(window.innerWidth - Math.min(340, window.innerWidth - 24) - 12, window.innerWidth - anchor.right),
+      ),
+      bottom: "auto",
+      maxHeight,
+      overflowY: "auto",
+      visibility: "visible",
+    });
+  }
+
+  useEffect(() => {
+    if (!launchPopoverOpen) return;
+
+    function closeOnOutsideClick(event: PointerEvent) {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (launchModeControlRef.current?.contains(target) || launchPopoverRef.current?.contains(target)) return;
+
+      if (launchModeControlRef.current) launchModeControlRef.current.open = false;
+      setLaunchPopoverOpen(false);
+      setLaunchPopoverStyle(undefined);
+    }
+
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    return () => document.removeEventListener("pointerdown", closeOnOutsideClick);
+  }, [launchPopoverOpen]);
 
   async function refreshStatus() {
     const next = await invoke<LauncherStatus>("get_status");
@@ -711,7 +794,37 @@ function App() {
     try {
       const settings = await invoke<LauncherSettings>("set_no_steam_mode", { enabled });
       setLauncherSettings(settings);
-      setMessage(enabled ? "Modo noSteam ativado." : "Modo Steam ativado.");
+      setMessage(enabled ? "Modo noSteam ativado." : "Modo noSteam desativado.");
+      setMessageType("success");
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function saveLaunchViaSteam(enabled: boolean) {
+    setSettingsBusy(true);
+    try {
+      const settings = await invoke<LauncherSettings>("set_launch_via_steam", { enabled });
+      setLauncherSettings(settings);
+      setMessage("Método de inicialização atualizado.");
+      setMessageType("success");
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function saveLaunchIntegrationsEnabled(enabled: boolean) {
+    setSettingsBusy(true);
+    try {
+      const settings = await invoke<LauncherSettings>("set_launch_integrations_enabled", { enabled });
+      setLauncherSettings(settings);
+      setMessage("Opções PZOpt / ZombieBuddy atualizadas.");
       setMessageType("success");
     } catch (error) {
       setMessage(String(error));
@@ -1027,7 +1140,7 @@ function App() {
       || (appUpdateState === "available" && import.meta.env.DEV);
 
     return (
-      <main className="launcher startup-update-screen" data-font-size={launcherSettings?.fontSize ?? "standard"}>
+      <main className="launcher startup-update-screen" data-font-size={launcherSettings?.fontSize ?? "compact"}>
         <section className="startup-update-panel page-view" aria-labelledby="startup-update-title">
           <div className="startup-update-brand">
             <img src={logoImage} alt="Project Zomboid" />
@@ -1044,9 +1157,9 @@ function App() {
             {updateInProgress ? (
               <span className="button-spinner startup-update-spinner" aria-hidden="true" />
             ) : appUpdateState === "current" ? (
-              <span className="startup-update-check" aria-hidden="true">✓</span>
+              <CircleCheck aria-hidden="true" />
             ) : appUpdateState === "error" ? (
-              <span className="startup-update-warning" aria-hidden="true">!</span>
+              <CircleAlert aria-hidden="true" />
             ) : (
               <DownloadIcon />
             )}
@@ -1078,7 +1191,7 @@ function App() {
                 onClick={() => setShowStartupUpdateScreen(false)}
               >
                 <span>{t(appUpdateState === "error" ? "Continuar sem atualizar" : "Continuar para o launcher")}</span>
-                <span aria-hidden="true">→</span>
+                <ArrowRight aria-hidden="true" />
               </button>
             </div>
           )}
@@ -1088,7 +1201,7 @@ function App() {
   }
 
   return (
-    <main className={"launcher " + (previewMode ? "preview-mode" : "")} data-font-size={launcherSettings?.fontSize ?? "standard"}>
+    <main className={"launcher " + (previewMode ? "preview-mode" : "")} data-font-size={launcherSettings?.fontSize ?? "compact"}>
       <header className="topbar">
         <div className="brand">
           <img className="brand-logo" src={logoImage} alt="Project Zomboid" />
@@ -1156,7 +1269,7 @@ function App() {
             ) : appUpdateState === "available" ? (
               <DownloadIcon />
             ) : appUpdateState === "current" ? (
-              <span className="app-update-check" aria-hidden="true">✓</span>
+              <CircleCheck aria-hidden="true" />
             ) : (
               <RefreshIcon />
             )}
@@ -1172,7 +1285,9 @@ function App() {
           aria-live={messageType === "error" ? "assertive" : "polite"}
           aria-atomic="true"
         >
-          <span className="message-mark" aria-hidden="true">{messageType === "success" ? "✓" : "!"}</span>
+          <span className="message-mark" aria-hidden="true">
+            {messageType === "success" ? <CircleCheck /> : messageType === "warning" ? <TriangleAlert /> : <CircleX />}
+          </span>
           <span>{t(message)}</span>
           <button type="button" onClick={() => setMessage("")} aria-label={t("Fechar")} title={t("Fechar")}>
             <CloseIcon />
@@ -1250,10 +1365,7 @@ function App() {
           </div>
           <div className="folder-row">
             <div className="folder-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24">
-                <path d="M3.5 6.5h6l2 2h9v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
-                <path d="M3.5 9h17" />
-              </svg>
+              <FolderIcon />
             </div>
             <div className="folder-copy">
               <span>{t("Pasta do jogo")}</span>
@@ -1278,7 +1390,7 @@ function App() {
             aria-live="polite"
           >
             <span className="package-version-mark" aria-hidden="true">
-              {checkingPackageVersion ? <span className="button-spinner small" /> : homePackageVersion.mark}
+              {checkingPackageVersion ? <span className="button-spinner small" /> : <PackageVersionIcon state={packageVersion.state} />}
             </span>
             <span className="package-version-copy">
               <strong>{homePackageVersion.title}</strong>
@@ -1350,19 +1462,25 @@ function App() {
               {launching || operation === "mods" || (checkingPackageVersion && page === "game" && status?.installed) ? (
                 <span className="button-spinner" aria-hidden="true" />
               ) : (
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  {status?.installed ? (
-                    gameIsRunning
-                      ? <path d="M7 5h4v14H7zM13 5h4v14h-4z" />
-                      : <path d="m9 5 10 7-10 7z" />
-                  ) : (
-                    <path d="M12 3v12m-5-5 5 5 5-5M5 17v3h14v-3" />
-                  )}
-                </svg>
+                status?.installed ? gameIsRunning ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" /> : <DownloadIcon aria-hidden="true" />
               )}
             </button>
             {page === "game" && status?.installed && (
-              <details className="launch-mode-control">
+              <details
+                ref={launchModeControlRef}
+                className="launch-mode-control"
+                onToggle={(event) => {
+                  const control = event.currentTarget;
+                  if (!control.open) {
+                    setLaunchPopoverOpen(false);
+                    setLaunchPopoverStyle(undefined);
+                    return;
+                  }
+                  setLaunchPopoverOpen(true);
+                  setLaunchPopoverStyle({ visibility: "hidden" });
+                  requestAnimationFrame(() => positionLaunchPopover(control));
+                }}
+              >
                 <summary
                   className="launch-mode-button"
                   aria-label={t("Configurações de inicialização")}
@@ -1370,9 +1488,50 @@ function App() {
                 >
                   <Settings size={20} strokeWidth={1.8} aria-hidden="true" />
                 </summary>
-                <div className="launch-mode-popover">
-                  <strong>{t("Modo de inicialização")}</strong>
-                  <label className="launch-mode-option">
+                {launchPopoverOpen && createPortal(
+                  <div
+                    ref={launchPopoverRef}
+                    className="launch-mode-popover"
+                    data-font-size={launcherSettings?.fontSize ?? "compact"}
+                    style={launchPopoverStyle}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape" && launchModeControlRef.current) {
+                        launchModeControlRef.current.open = false;
+                        setLaunchPopoverOpen(false);
+                        setLaunchPopoverStyle(undefined);
+                      }
+                    }}
+                  >
+                  <strong>{t("Iniciar por")}</strong>
+                  <div className="launch-mode-options" role="radiogroup" aria-label={t("Iniciar por")}>
+                    <label className="launch-mode-option">
+                      <input
+                        type="radio"
+                        name="launch-source"
+                        checked={!(launcherSettings?.launchViaSteam ?? false)}
+                        onChange={() => void saveLaunchViaSteam(false)}
+                        disabled={settingsBusy || busy || launching || appUpdating || gameIsRunning || previewMode}
+                      />
+                      <span>
+                        <b>{t("Arquivo local")}</b>
+                        <small>{t("Executar o arquivo de inicialização selecionado.")}</small>
+                      </span>
+                    </label>
+                    <label className="launch-mode-option">
+                      <input
+                        type="radio"
+                        name="launch-source"
+                        checked={launcherSettings?.launchViaSteam ?? false}
+                        onChange={() => void saveLaunchViaSteam(true)}
+                        disabled={settingsBusy || busy || launching || appUpdating || gameIsRunning || previewMode}
+                      />
+                      <span>
+                        <b>{t("Steam")}</b>
+                        <small>{t("Iniciar pela Steam e usar as opções salvas nas propriedades do jogo.")}</small>
+                      </span>
+                    </label>
+                  </div>
+                  <label className="launch-mode-option launch-mode-no-steam-option">
                     <input
                       type="checkbox"
                       checked={launcherSettings?.noSteamMode ?? true}
@@ -1381,10 +1540,43 @@ function App() {
                     />
                     <span>
                       <b>{t("Modo noSteam")}</b>
-                      <small>{t("Iniciar o jogo sem Steam. Use o modo Steam para servidores Steam.")}</small>
+                      <small>{t("Ativar o modo noSteam, independentemente de iniciar pelo arquivo local ou pela Steam.")}</small>
                     </span>
                   </label>
-                </div>
+                  <label className="launch-mode-option launch-mode-integration-option">
+                    <input
+                      type="checkbox"
+                      checked={launcherSettings?.launchIntegrationsEnabled ?? false}
+                      onChange={(event) => void saveLaunchIntegrationsEnabled(event.target.checked)}
+                      disabled={
+                        settingsBusy ||
+                        busy ||
+                        launching ||
+                        appUpdating ||
+                        gameIsRunning ||
+                        previewMode ||
+                        !(launcherSettings?.pzOptimizationDetected || launcherSettings?.zombieBuddyDetected)
+                      }
+                    />
+                    <span>
+                      <b>{t("PZOpt / ZombieBuddy")}</b>
+                      <small>
+                        {launcherSettings?.pzOptimizationDetected || launcherSettings?.zombieBuddyDetected ? (
+                          <>
+                            {t("Detected in game folder:")} {[
+                              launcherSettings.pzOptimizationDetected ? "PZ Optimization" : null,
+                              launcherSettings.zombieBuddyDetected ? "ZombieBuddy" : null,
+                          ].filter(Boolean).join(" + ")}. {t("Steam uses saved launch options for PZOpt, ZombieBuddy, and noSteam. Close Steam once to sync changes; later launches work while Steam is open.")}
+                          </>
+                        ) : (
+                          t("No PZOpt or ZombieBuddy files were detected in the game folder.")
+                        )}
+                      </small>
+                    </span>
+                  </label>
+                  </div>,
+                  document.body,
+                )}
               </details>
             )}
             {gameIsRunning && (
@@ -1627,7 +1819,7 @@ function SettingsPage({
         <label className="settings-source-field">
           <span>{t("Tamanho do texto")}</span>
           <select
-            value={settings?.fontSize ?? "standard"}
+            value={settings?.fontSize ?? "compact"}
             onChange={(event) => void onFontSizeChange(event.target.value as FontSize)}
             disabled={controlsDisabled}
             aria-label={t("Tamanho da fonte")}
@@ -1640,7 +1832,7 @@ function SettingsPage({
       </div>
 
       <div className="settings-row">
-        <span className="settings-icon" aria-hidden="true"><FolderIcon /></span>
+        <span className="settings-icon" aria-hidden="true"><HardDrive /></span>
         <div className="settings-copy">
           <div className="settings-title-row">
             <h2>{t("Arquivos do jogo")}</h2>
@@ -1656,7 +1848,7 @@ function SettingsPage({
       </div>
 
       <div className="settings-row installation-management-row">
-        <span className="settings-icon" aria-hidden="true"><FolderIcon /></span>
+        <span className="settings-icon" aria-hidden="true"><FolderCog /></span>
         <div className="settings-copy">
           <div className="settings-title-row"><h2>{t("Gerenciar instalação")}</h2></div>
           <p>{t("Mova a instalação para outra pasta ou exclua os arquivos do jogo.")}</p>
@@ -1687,7 +1879,7 @@ function SettingsPage({
       {destinationDialogError && <div className="message error" role="alert">{t(destinationDialogError)}</div>}
 
       <div className="settings-row">
-        <span className="settings-icon" aria-hidden="true"><FolderIcon /></span>
+        <span className="settings-icon" aria-hidden="true"><Package /></span>
         <div className="settings-copy">
           <div className="settings-title-row">
             <h2>{t("Mods")}</h2>
@@ -1927,15 +2119,6 @@ function SettingsPage({
   );
 }
 
-function ScriptIcon() {
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M7 3.75h7l4 4v12.5H7a2 2 0 0 1-2-2V5.75a2 2 0 0 1 2-2Z" />
-      <path d="M14 3.75v4h4M8.5 12h7M8.5 15h7" />
-    </svg>
-  );
-}
-
 type ModsLibraryProps = {
   language: Language;
   gameRunning: boolean;
@@ -2082,6 +2265,18 @@ function ModsLibrary({
               : t(mods.length === 1 ? "{count} mod instalado" : "{count} mods instalados", { count: mods.length })}
           </span>
         </div>
+        <div className="mods-heading-tools">
+          <div className="mod-search">
+            <SearchIcon />
+            <input aria-label={t("Buscar mods instalados")} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("Buscar por nome, ID ou pasta")} />
+            {query && <button type="button" onClick={() => setQuery("")} aria-label={t("Limpar busca")}><CloseIcon /></button>}
+          </div>
+          <select value={filter} onChange={(event) => setFilter(event.target.value as ModFilter)} aria-label={t("Filtrar mods instalados")}>
+            <option value="all">{t("Todos os mods")}</option>
+            <option value="package" disabled={!snapshot?.packageKnown}>{t("No último pacote")}</option>
+            <option value="outside" disabled={!snapshot?.packageKnown}>{t("Fora do último pacote")}</option>
+          </select>
+        </div>
         <button className="folder-button refresh-mods" type="button" onClick={onRefresh} disabled={loading || checkingPackageVersion || busy || appUpdating || previewMode}>
           {loading ? <span className="button-spinner small" aria-hidden="true" /> : <RefreshIcon />}
           {t("Atualizar lista")}
@@ -2109,6 +2304,61 @@ function ModsLibrary({
 
       <div className="mods-workspace">
         <div className="mods-main-column">
+          <div className="installed-mod-list" aria-live="polite">
+            {filteredMods.length > 0 && (
+              <div className="installed-mod-head">
+                <label className="installed-mod-select-all">
+                  <input
+                    ref={visibleSelectionRef}
+                    type="checkbox"
+                    checked={allVisibleSelected}
+                    onChange={toggleVisibleSelection}
+                    disabled={busy || appUpdating || previewMode || filteredMods.length === 0}
+                    aria-label={t("Selecionar todos os mods visíveis")}
+                    title={t("Selecionar todos os mods visíveis")}
+                  />
+                  <span>{t("Selecionar todos os mods visíveis")}</span>
+                </label>
+                <span>{t(filteredMods.length === 1 ? "{count} resultado" : "{count} resultados", { count: filteredMods.length })}</span>
+              </div>
+            )}
+            {loading ? (
+              <div className="mods-empty"><span className="button-spinner" aria-hidden="true" /><strong>{t("Carregando mods instalados…")}</strong></div>
+            ) : filteredMods.length === 0 ? (
+              <div className="mods-empty">
+                <FolderIcon />
+                <strong>{t(mods.length ? "Nenhum mod corresponde ao filtro" : "Nenhum mod encontrado nesta pasta")}</strong>
+                <span>{t("Instale mods pelo pacote ou confira a pasta indicada acima.")}</span>
+              </div>
+            ) : filteredMods.map((mod) => (
+              <label className={`installed-mod-card ${selectedFolders.includes(mod.folderName) ? "selected" : ""}`} key={mod.folderName}>
+                <input
+                  type="checkbox"
+                  checked={selectedFolders.includes(mod.folderName)}
+                  onChange={() => toggleModSelection(mod.folderName)}
+                  disabled={busy || appUpdating || previewMode}
+                  aria-label={t("Selecionar {name}", { name: mod.name })}
+                />
+                <InstalledModThumbnail mod={mod} previewMode={previewMode} />
+                <span className="installed-mod-copy">
+                  <strong title={mod.name}>{mod.name}</strong>
+                  <small title={`${mod.id} · ${mod.folderName}`}>{mod.id} · {mod.folderName}{mod.version ? ` · v${mod.version}` : ""}</small>
+                  <span className="installed-mod-meta">
+                    <span className="build-list">
+                      {mod.supportedBuilds.length ? mod.supportedBuilds.map((build) => `B${build}`).join(" · ") : t("Não indicado")}
+                    </span>
+                    <span className={`package-badge ${snapshot?.packageKnown ? mod.inLastPackage ? "in-package" : "outside-package" : "unknown-package"}`}>
+                      {snapshot?.packageKnown ? mod.inLastPackage ? t("No pacote") : t("Fora do pacote") : t("Sem sincronização")}
+                    </span>
+                  </span>
+                </span>
+              </label>
+            ))}
+          </div>
+
+        </div>
+
+        <aside className="mods-side-column" aria-label={t("Controles de mods e pacote")}>
           <div className="mods-preset-row">
             <label className="mods-preset-control">
               <span>{t("Preset do jogo")}</span>
@@ -2137,7 +2387,7 @@ function ModsLibrary({
               disabled={!selectedPreset || !modsPath || gameRunning || busy || appUpdating || previewMode || activatingPreset}
               aria-busy={activatingPreset}
             >
-              {activatingPreset ? <span className="button-spinner small" aria-hidden="true" /> : <span aria-hidden="true">✓</span>}
+              {activatingPreset ? <span className="button-spinner small" aria-hidden="true" /> : <CircleCheck aria-hidden="true" />}
               {t(activatingPreset ? "Ativando preset..." : "Ativar preset")}
             </button>
             <small className={`mods-preset-note${snapshot?.presetError ? " error" : ""}`}>
@@ -2146,92 +2396,19 @@ function ModsLibrary({
           </div>
 
           <div className="mods-controls">
-        <div className="mod-search">
-          <SearchIcon />
-          <input aria-label={t("Buscar mods instalados")} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("Buscar por nome, ID ou pasta")} />
-          {query && <button type="button" onClick={() => setQuery("")} aria-label={t("Limpar busca")}><CloseIcon /></button>}
-        </div>
-        <select value={filter} onChange={(event) => setFilter(event.target.value as ModFilter)} aria-label={t("Filtrar mods instalados")}>
-          <option value="all">{t("Todos os mods")}</option>
-          <option value="package" disabled={!snapshot?.packageKnown}>{t("No último pacote")}</option>
-          <option value="outside" disabled={!snapshot?.packageKnown}>{t("Fora do último pacote")}</option>
-        </select>
-        <span className="mods-result-count">
-          {t(filteredMods.length === 1 ? "{count} resultado" : "{count} resultados", { count: filteredMods.length })}
-          {snapshot?.packageKnown
-            ? ` · ${t("{count} selecionados", { count: selectedFolders.length })}`
-            : ` · ${t("sincronize o pacote para filtrar por inclusão")}`}
-        </span>
-        <button className="remove-selected-button" type="button" onClick={() => setPendingRemoval(selectedMods)} disabled={!selectedMods.length || gameRunning || busy || appUpdating || previewMode}>
-          <TrashIcon /> {t("Remover selecionados")}
-        </button>
-      </div>
-
-      <div className="installed-mod-list" aria-live="polite">
-        {filteredMods.length > 0 && (
-          <div className="installed-mod-head">
-            <label className="installed-mod-select-all">
-              <input
-                ref={visibleSelectionRef}
-                type="checkbox"
-                checked={allVisibleSelected}
-                onChange={toggleVisibleSelection}
-                disabled={busy || appUpdating || previewMode || filteredMods.length === 0}
-                aria-label={t("Selecionar todos os mods visíveis")}
-                title={t("Selecionar todos os mods visíveis")}
-              />
-              <span>{t("Selecionar todos os mods visíveis")}</span>
-            </label>
-            <span>{t(filteredMods.length === 1 ? "{count} resultado" : "{count} resultados", { count: filteredMods.length })}</span>
-          </div>
-        )}
-        {loading ? (
-          <div className="mods-empty"><span className="button-spinner" aria-hidden="true" /><strong>{t("Carregando mods instalados…")}</strong></div>
-        ) : filteredMods.length === 0 ? (
-          <div className="mods-empty">
-            <FolderIcon />
-            <strong>{t(mods.length ? "Nenhum mod corresponde ao filtro" : "Nenhum mod encontrado nesta pasta")}</strong>
-            <span>{t("Instale mods pelo pacote ou confira a pasta indicada acima.")}</span>
-          </div>
-        ) : filteredMods.map((mod) => (
-          <label className={`installed-mod-card ${selectedFolders.includes(mod.folderName) ? "selected" : ""}`} key={mod.folderName}>
-            <input
-              type="checkbox"
-              checked={selectedFolders.includes(mod.folderName)}
-              onChange={() => toggleModSelection(mod.folderName)}
-              disabled={busy || appUpdating || previewMode}
-              aria-label={t("Selecionar {name}", { name: mod.name })}
-            />
-            <InstalledModThumbnail mod={mod} previewMode={previewMode} />
-            <span className="installed-mod-copy">
-              <strong title={mod.name}>{mod.name}</strong>
-              <small title={`${mod.id} · ${mod.folderName}`}>{mod.id} · {mod.folderName}{mod.version ? ` · v${mod.version}` : ""}</small>
-              <span className="installed-mod-meta">
-                <span className="build-list">
-                  {mod.supportedBuilds.length ? mod.supportedBuilds.map((build) => `B${build}`).join(" · ") : t("Não indicado")}
-                </span>
-                <span className={`package-badge ${snapshot?.packageKnown ? mod.inLastPackage ? "in-package" : "outside-package" : "unknown-package"}`}>
-                  {snapshot?.packageKnown ? mod.inLastPackage ? t("No pacote") : t("Fora do pacote") : t("Sem sincronização")}
-                </span>
-              </span>
+            <span className="mods-result-count">
+              {t("{count} selecionados", { count: selectedFolders.length })}
             </span>
-          </label>
-        ))}
-      </div>
+            <button className="remove-selected-button" type="button" onClick={() => setPendingRemoval(selectedMods)} disabled={!selectedMods.length || gameRunning || busy || appUpdating || previewMode}>
+              <TrashIcon /> {t("Remover selecionados")}
+            </button>
+          </div>
 
-      <p className="mods-footnote">
-        {t(gameRunning
-          ? "O Project Zomboid está aberto. Feche-o ou encerre-o à força antes de atualizar, remover mods ou ativar um preset."
-          : "Feche o jogo antes de atualizar, remover mods ou ativar um preset. Os presets salvos no jogo não serão alterados.")}
-      </p>
-        </div>
-
-        <aside className="mods-side-column" aria-label={t("Atualização do pacote de mods")}>
           <div className="mods-package-row">
             <div className="package-row-copy">
               <div className={`package-version-status ${versionDisplay.tone}`} role="status" aria-live="polite">
                 <span className="package-version-mark" aria-hidden="true">
-                  {checkingPackageVersion ? <span className="button-spinner small" /> : versionDisplay.mark}
+                  {checkingPackageVersion ? <span className="button-spinner small" /> : <PackageVersionIcon state={packageVersion.state} />}
                 </span>
                 <span className="package-version-copy">
                   <strong>{versionDisplay.title}</strong>
@@ -2294,8 +2471,15 @@ function ModsLibrary({
               </div>
             </div>
           )}
+
         </aside>
       </div>
+
+      <p className="mods-footnote">
+        {t(gameRunning
+          ? "O Project Zomboid está aberto. Feche-o ou encerre-o à força antes de atualizar, remover mods ou ativar um preset."
+          : "Feche o jogo antes de atualizar, remover mods ou ativar um preset. Os presets salvos no jogo não serão alterados.")}
+      </p>
 
       {pendingRemoval && (
         <div className="modal-backdrop">
@@ -2354,34 +2538,6 @@ function InstalledModThumbnail({ mod, previewMode }: { mod: InstalledMod; previe
   );
 }
 
-function FolderIcon() {
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5h6l2 2h9v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" /><path d="M3.5 9h17" /></svg>;
-}
-
-function OpenFolderIcon() {
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7h6l2 2h9l-2 10h-15z" /><path d="M14 5h5v5m0-5-7 7" /></svg>;
-}
-
-function RefreshIcon() {
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5" /><path d="M6.1 9a6.5 6.5 0 0 1 10.7-2L20 12M4 12l3.2 5a6.5 6.5 0 0 0 10.7-2" /></svg>;
-}
-
-function DownloadIcon() {
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 17v3h14v-3" /></svg>;
-}
-
-function SearchIcon() {
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3" /><path d="m16 16 4.5 4.5" /></svg>;
-}
-
-function CloseIcon() {
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>;
-}
-
-function TrashIcon() {
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m3 0-.8 13H6.8L6 7m4 4v5m4-5v5" /></svg>;
-}
-
 function cancellingLabel(operation: Operation, progress: InstallProgress | null, cancelling: boolean) {
   if (operation === "game") return "Finalizando...";
   if (progress?.stage === "installing") return "Finalizando...";
@@ -2394,7 +2550,6 @@ function packageVersionDisplay(status: ModPackageUpdateStatus, checking: boolean
   if (checking) {
     return {
       tone: "checking",
-      mark: "",
       title: t("Verificando versão do pacote"),
       description: t("Consultando a lista de mods no Google Drive."),
     };
@@ -2404,38 +2559,48 @@ function packageVersionDisplay(status: ModPackageUpdateStatus, checking: boolean
     case "upToDate":
       return {
         tone: "current",
-        mark: "✓",
         title: t("Pacote atualizado"),
         description: t("A revisão do pacote confere e as pastas dos mods estão presentes."),
       };
     case "updateAvailable":
       return {
         tone: "outdated",
-        mark: "↑",
         title: t("Atualização disponível"),
         description: t("O pacote no Drive mudou ou há mods faltando na pasta local."),
       };
     case "notInstalled":
       return {
         tone: "outdated",
-        mark: "↓",
         title: t("Mods não instalados"),
         description: t("Instale o pacote recomendado antes de jogar."),
       };
     case "unavailable":
       return {
         tone: "unavailable",
-        mark: "!",
         title: t("Não foi possível verificar agora"),
         description: t("Confira sua conexão ou tente novamente."),
       };
     default:
       return {
         tone: "unknown",
-        mark: "i",
         title: t("Versão não registrada"),
         description: t("Atualize o pacote uma vez para ativar este aviso."),
       };
+  }
+}
+
+function PackageVersionIcon({ state }: { state: ModPackageUpdateStatus["state"] }) {
+  switch (state) {
+    case "upToDate":
+      return <CircleCheck />;
+    case "updateAvailable":
+      return <CircleArrowUp />;
+    case "notInstalled":
+      return <DownloadIcon />;
+    case "unavailable":
+      return <CircleAlert />;
+    default:
+      return <Info />;
   }
 }
 

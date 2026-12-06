@@ -74,6 +74,10 @@ struct Settings {
     #[serde(default)]
     no_steam_mode: Option<bool>,
     #[serde(default)]
+    launch_via_steam: Option<bool>,
+    #[serde(default)]
+    launch_integrations_enabled: Option<bool>,
+    #[serde(default)]
     font_size: Option<String>,
 }
 
@@ -114,7 +118,23 @@ struct LauncherSettingsSnapshot {
     append_package_mods: bool,
     close_launcher_on_game_start: bool,
     no_steam_mode: bool,
+    launch_via_steam: bool,
+    launch_integrations_enabled: bool,
+    pz_optimization_detected: bool,
+    zombie_buddy_detected: bool,
     font_size: String,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LaunchIntegrationDetection {
+    pz_optimization: bool,
+    zombie_buddy: bool,
+}
+
+impl LaunchIntegrationDetection {
+    fn any(self) -> bool {
+        self.pz_optimization || self.zombie_buddy
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -400,6 +420,7 @@ fn open_configured_folder(app: AppHandle, folder: String) -> Result<(), String> 
 fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, String> {
     let settings = read_settings(&app)?;
     let install_dir = selected_install_dir(&app)?;
+    let launch_integrations = detect_launch_integrations(&install_dir);
     let launch_script = settings.launch_script.clone().unwrap_or_else(|| {
         install_dir
             .join("Start-PZ-NoSteam.cmd")
@@ -432,11 +453,17 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
         append_package_mods: settings.append_package_mods.unwrap_or(false),
         close_launcher_on_game_start: settings.close_launcher_on_game_start.unwrap_or(false),
         no_steam_mode: settings.no_steam_mode.unwrap_or(true),
+        launch_via_steam: settings.launch_via_steam.unwrap_or(false),
+        launch_integrations_enabled: settings
+            .launch_integrations_enabled
+            .unwrap_or_else(|| launch_integrations.any()),
+        pz_optimization_detected: launch_integrations.pz_optimization,
+        zombie_buddy_detected: launch_integrations.zombie_buddy,
         font_size: settings
             .font_size
             .as_deref()
             .filter(|size| matches!(*size, "compact" | "standard" | "large"))
-            .unwrap_or("standard")
+            .unwrap_or("compact")
             .to_string(),
     })
 }
@@ -484,6 +511,25 @@ fn set_close_launcher_on_game_start(
 fn set_no_steam_mode(app: AppHandle, enabled: bool) -> Result<LauncherSettingsSnapshot, String> {
     let mut settings = read_settings(&app)?;
     settings.no_steam_mode = Some(enabled);
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
+}
+
+#[tauri::command]
+fn set_launch_via_steam(app: AppHandle, enabled: bool) -> Result<LauncherSettingsSnapshot, String> {
+    let mut settings = read_settings(&app)?;
+    settings.launch_via_steam = Some(enabled);
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
+}
+
+#[tauri::command]
+fn set_launch_integrations_enabled(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<LauncherSettingsSnapshot, String> {
+    let mut settings = read_settings(&app)?;
+    settings.launch_integrations_enabled = Some(enabled);
     write_settings(&app, &settings)?;
     get_launcher_settings(app)
 }
@@ -768,8 +814,21 @@ fn launch_game_inner(app: AppHandle) -> Result<(), String> {
         return Err("O Project Zomboid já está em execução.".into());
     }
 
+    let settings = read_settings(&app)?;
+    let no_steam_mode = settings.no_steam_mode.unwrap_or(true);
+    if settings.launch_via_steam.unwrap_or(false) {
+        #[cfg(windows)]
+        {
+            let integrations = detect_launch_integrations(&install_dir);
+            let enabled = settings
+                .launch_integrations_enabled
+                .unwrap_or_else(|| integrations.any());
+            prepare_steam_launch_options(&install_dir, integrations, enabled, no_steam_mode)?;
+        }
+        return launch_via_steam(no_steam_mode);
+    }
+
     let launch_script = selected_launch_script(&app)?;
-    let no_steam_mode = read_settings(&app)?.no_steam_mode.unwrap_or(true);
     let (launch_file, working_dir) = if launch_script.is_file() {
         let working_dir = launch_script
             .parent()
@@ -825,6 +884,614 @@ fn launch_game_inner(app: AppHandle) -> Result<(), String> {
         .spawn()
         .map_err(|_| "Não foi possível iniciar o jogo pelo arquivo configurado.".to_string())?;
     Ok(())
+}
+
+fn launch_via_steam(no_steam_mode: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    let launch_url = {
+        let _ = no_steam_mode;
+        "steam://rungameid/108600"
+    };
+    #[cfg(not(windows))]
+    let launch_url = if no_steam_mode {
+        "steam://run/108600//-nosteam/"
+    } else {
+        "steam://rungameid/108600"
+    };
+
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/D", "/S", "/C"])
+            .raw_arg(format!("start \"\" \"{launch_url}\""));
+        command.creation_flags(0x08000000);
+        let status = command
+            .status()
+            .map_err(|_| "Não foi possível abrir o Project Zomboid pela Steam. Verifique se a Steam está instalada.".to_string())?;
+        if !status.success() {
+            return Err(
+                "Não foi possível abrir o Project Zomboid pela Steam. Verifique se a Steam está instalada."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        Command::new("xdg-open")
+            .arg(launch_url)
+            .spawn()
+            .map_err(|_| {
+                "Não foi possível abrir o Project Zomboid pela Steam. Verifique se a Steam está instalada."
+                    .to_string()
+            })?;
+        Ok(())
+    }
+}
+
+fn detect_launch_integrations(install_dir: &Path) -> LaunchIntegrationDetection {
+    LaunchIntegrationDetection {
+        pz_optimization: install_dir.join("pzopt-launch.cmd").is_file()
+            && install_dir
+                .join("pzopt")
+                .join("agent")
+                .join("pzopt-agent.jar")
+                .is_file(),
+        zombie_buddy: install_dir.join("zbNative.dll").is_file()
+            && install_dir.join("ZombieBuddy.jar").is_file(),
+    }
+}
+
+#[cfg(windows)]
+fn prepare_steam_launch_options(
+    install_dir: &Path,
+    integrations: LaunchIntegrationDetection,
+    enabled: bool,
+    no_steam_mode: bool,
+) -> Result<(), String> {
+    let config_path = steam_local_config_path()?;
+    let config = fs::read_to_string(&config_path)
+        .map_err(|_| "Não foi possível ler as opções de inicialização da Steam.".to_string())?;
+    let current = vdf_launch_options(&config)?;
+    let desired = compose_steam_launch_options(
+        &current,
+        install_dir,
+        integrations,
+        enabled,
+        no_steam_mode,
+    )?;
+    if current == desired {
+        return Ok(());
+    }
+    if steam_client_is_running()? {
+        return Err("Mantenha a Steam fechada e clique em Jogar no launcher. Ele sincronizará as opções e abrirá a Steam automaticamente.".into());
+    }
+
+    let updated = set_vdf_launch_options(&config, &desired)?;
+    replace_local_config(&config_path, updated.as_bytes())
+}
+
+#[cfg(windows)]
+fn compose_steam_launch_options(
+    current: &str,
+    install_dir: &Path,
+    integrations: LaunchIntegrationDetection,
+    enabled: bool,
+    no_steam_mode: bool,
+) -> Result<String, String> {
+    let without_pzopt = remove_pzopt_launch_wrapper(current)?;
+    let without_zombie_buddy = remove_zombie_buddy_launch_options(&without_pzopt);
+    let mut options = remove_no_steam_launch_option(&without_zombie_buddy);
+    if enabled && integrations.pz_optimization {
+        let tokens = command_line_tokens(&options);
+        if let Some(command_index) = tokens
+            .iter()
+            .position(|token| token.value.eq_ignore_ascii_case("%command%"))
+        {
+            if command_index != 0 {
+                return Err("As opções de inicialização do Project Zomboid têm um wrapper personalizado que não pode ser combinado automaticamente com o PZOpt.".into());
+            }
+            options = options[tokens[command_index].end..].trim().to_string();
+        }
+
+        let windows_dir = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let conhost = windows_dir.join("System32").join("conhost.exe");
+        let pzopt = install_dir.join("pzopt-launch.cmd");
+        options = format!(
+            "{} --headless {} %command%{}",
+            quote_windows_path(&conhost),
+            quote_windows_path(&pzopt),
+            if options.is_empty() {
+                String::new()
+            } else {
+                format!(" {options}")
+            }
+        );
+    }
+
+    if enabled && integrations.zombie_buddy {
+        if !options.is_empty() {
+            options.push(' ');
+        }
+        options.push_str("-agentlib:zbNative --");
+    }
+    if no_steam_mode {
+        if !options.is_empty() {
+            options.push(' ');
+        }
+        options.push_str("-nosteam");
+    }
+    Ok(options)
+}
+
+#[cfg(windows)]
+fn quote_windows_path(path: &Path) -> String {
+    format!("\"{}\"", path.to_string_lossy())
+}
+
+#[cfg(windows)]
+fn remove_pzopt_launch_wrapper(options: &str) -> Result<String, String> {
+    let tokens = command_line_tokens(options);
+    let Some(pzopt_index) = tokens.iter().position(|token| {
+        token
+            .value
+            .to_ascii_lowercase()
+            .ends_with("pzopt-launch.cmd")
+    }) else {
+        return Ok(options.trim().to_string());
+    };
+
+    let is_managed_wrapper = pzopt_index == 2
+        && tokens[0]
+            .value
+            .to_ascii_lowercase()
+            .ends_with("conhost.exe")
+        && tokens[1].value.eq_ignore_ascii_case("--headless")
+        && tokens
+            .get(3)
+            .is_some_and(|token| token.value.eq_ignore_ascii_case("%command%"));
+    if !is_managed_wrapper {
+        return Err("As opções de inicialização do Project Zomboid têm um wrapper personalizado que o launcher não pode alterar com segurança.".into());
+    }
+
+    Ok(options[tokens[3].end..].trim().to_string())
+}
+
+#[cfg(windows)]
+fn remove_zombie_buddy_launch_options(options: &str) -> String {
+    let tokens = command_line_tokens(options);
+    let mut removed = vec![false; tokens.len()];
+    for (index, token) in tokens.iter().enumerate() {
+        let value = token.value.to_ascii_lowercase();
+        if value == "-agentlib:zbnative" || value.starts_with("-agentlib:zbnative=") {
+            removed[index] = true;
+            if tokens.get(index + 1).is_some_and(|next| next.value == "--") {
+                removed[index + 1] = true;
+            }
+        }
+    }
+
+    tokens
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !removed[*index])
+        .map(|(_, token)| &options[token.start..token.end])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(windows)]
+fn remove_no_steam_launch_option(options: &str) -> String {
+    command_line_tokens(options)
+        .into_iter()
+        .filter(|token| !token.value.eq_ignore_ascii_case("-nosteam"))
+        .map(|token| options[token.start..token.end].to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(windows)]
+struct CommandLineToken {
+    value: String,
+    start: usize,
+    end: usize,
+}
+
+#[cfg(windows)]
+fn command_line_tokens(value: &str) -> Vec<CommandLineToken> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    let mut token = String::new();
+    let mut quoted = false;
+
+    for (index, character) in value.char_indices() {
+        if character == '"' {
+            if start.is_none() {
+                start = Some(index);
+            }
+            quoted = !quoted;
+        } else if character.is_whitespace() && !quoted {
+            if let Some(token_start) = start.take() {
+                tokens.push(CommandLineToken {
+                    value: std::mem::take(&mut token),
+                    start: token_start,
+                    end: index,
+                });
+            }
+        } else {
+            if start.is_none() {
+                start = Some(index);
+            }
+            token.push(character);
+        }
+    }
+
+    if let Some(token_start) = start {
+        tokens.push(CommandLineToken {
+            value: token,
+            start: token_start,
+            end: value.len(),
+        });
+    }
+    tokens
+}
+
+#[cfg(windows)]
+fn steam_app_launch_options_block(input: &str) -> Result<(usize, usize), String> {
+    let apps_pattern = Regex::new(r#"(?im)^[ \t]*"apps"\s*\{"#)
+        .map_err(|_| "A configuração local da Steam está inválida.".to_string())?;
+    let Some(apps_match) = apps_pattern.find(input) else {
+        return Err("A configuração local da Steam não tem a estrutura esperada.".into());
+    };
+    let apps_open = apps_match.end() - 1;
+    let apps_close = vdf_block_end(input, apps_open)?;
+    let app_pattern = Regex::new(r#"(?im)^[ \t]*"108600"\s*\{"#)
+        .map_err(|_| "A configuração local da Steam está inválida.".to_string())?;
+    let app_search_start = apps_open + 1;
+    let Some(app_match) = app_pattern.find(&input[app_search_start..apps_close]) else {
+        return Err("A configuração local da Steam não tem a estrutura esperada.".into());
+    };
+    let app_open = app_search_start + app_match.end() - 1;
+    let app_close = vdf_block_end(input, app_open)?;
+    Ok((app_open, app_close))
+}
+
+#[cfg(windows)]
+fn vdf_block_end(input: &str, opening_brace: usize) -> Result<usize, String> {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut comment = false;
+
+    for (offset, character) in input[opening_brace..].char_indices() {
+        let index = opening_brace + offset;
+        if comment {
+            if character == '\n' {
+                comment = false;
+            }
+            continue;
+        }
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        if input[index..].starts_with("//") {
+            comment = true;
+        } else {
+            match character {
+                '"' => quoted = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Err("A configuração local da Steam está inválida.".into())
+}
+
+#[cfg(windows)]
+fn vdf_launch_options(input: &str) -> Result<String, String> {
+    let (app_open, app_close) = steam_app_launch_options_block(input)?;
+    let body = &input[app_open + 1..app_close];
+    let pattern = Regex::new(r#"(?im)^[ \t]*"LaunchOptions"[ \t]*"((?:\\.|[^"\\])*)""#)
+        .map_err(|_| "A configuração local da Steam está inválida.".to_string())?;
+    Ok(pattern
+        .captures(body)
+        .and_then(|captures| captures.get(1))
+        .map(|value| decode_vdf_string(value.as_str()))
+        .unwrap_or_default())
+}
+
+#[cfg(windows)]
+fn set_vdf_launch_options(input: &str, value: &str) -> Result<String, String> {
+    let (app_open, app_close) = steam_app_launch_options_block(input)?;
+    let body = &input[app_open + 1..app_close];
+    let pattern = Regex::new(r#"(?im)^([ \t]*"LaunchOptions"[ \t]*)"((?:\\.|[^"\\])*)""#)
+        .map_err(|_| "A configuração local da Steam está inválida.".to_string())?;
+    let encoded_value = format!("\"{}\"", escape_vdf_string(value));
+
+    if let Some(captures) = pattern.captures(body) {
+        let full_match = captures.get(0).unwrap();
+        let key_prefix = captures.get(1).unwrap();
+        let mut updated = input.to_string();
+        updated.replace_range(
+            app_open + 1 + full_match.start()..app_open + 1 + full_match.end(),
+            &format!("{}{}", key_prefix.as_str(), encoded_value),
+        );
+        return Ok(updated);
+    }
+    if value.is_empty() {
+        return Ok(input.to_string());
+    }
+
+    let newline = if input.contains("\r\n") { "\r\n" } else { "\n" };
+    let line_start = input[..app_close]
+        .rfind('\n')
+        .map_or(app_close, |position| position + 1);
+    let closing_line = &input[line_start..app_close];
+    let closing_indent = closing_line
+        .chars()
+        .take_while(|character| matches!(character, ' ' | '\t'))
+        .collect::<String>();
+    let child_indent = format!("{}\t", closing_indent);
+    let mut updated = input.to_string();
+
+    if closing_line.trim().is_empty() {
+        updated.insert_str(
+            line_start,
+            &format!(
+                "{}\"LaunchOptions\"\t{}{}",
+                child_indent, encoded_value, newline
+            ),
+        );
+    } else {
+        updated.insert_str(
+            app_close,
+            &format!(
+                "{}{}\"LaunchOptions\"\t{}{}{}",
+                newline, child_indent, encoded_value, newline, closing_indent
+            ),
+        );
+    }
+    Ok(updated)
+}
+
+#[cfg(windows)]
+fn escape_vdf_string(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+#[cfg(windows)]
+fn decode_vdf_string(value: &str) -> String {
+    let mut decoded = String::new();
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            decoded.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some(next @ ('"' | '\\')) => decoded.push(next),
+            Some('n') => decoded.push('\n'),
+            Some('t') => decoded.push('\t'),
+            Some(other) => {
+                decoded.push('\\');
+                decoded.push(other);
+            }
+            None => decoded.push('\\'),
+        }
+    }
+    decoded
+}
+#[cfg(windows)]
+fn replace_local_config(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = path.with_file_name(format!("localconfig.vdf.pz-launcher-{suffix}.tmp"));
+    let backup = path.with_file_name(format!("localconfig.vdf.pz-launcher-{suffix}.bak"));
+    fs::write(&temporary, contents).map_err(|_| {
+        "Não foi possível preparar as opções de inicialização da Steam.".to_string()
+    })?;
+    if fs::rename(path, &backup).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err("Não foi possível atualizar as opções de inicialização da Steam.".into());
+    }
+    if fs::rename(&temporary, path).is_err() {
+        let _ = fs::rename(&backup, path);
+        let _ = fs::remove_file(&temporary);
+        return Err("Não foi possível substituir as opções de inicialização da Steam.".into());
+    }
+    let _ = fs::remove_file(backup);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn steam_local_config_path() -> Result<PathBuf, String> {
+    let root = steam_install_dir()?;
+    let login_users = root.join("config").join("loginusers.vdf");
+    let login_text = fs::read_to_string(&login_users)
+        .map_err(|_| "Não foi possível identificar a conta ativa da Steam.".to_string())?;
+    let active_account = if steam_client_is_running()? {
+        active_steam_account_id()
+    } else {
+        None
+    };
+    let account = active_account
+        .or_else(|| most_recent_steam_account_id(&login_text))
+        .or_else(|| single_steam_account_id(&root));
+    let account = account
+        .ok_or_else(|| "Não foi possível identificar a conta ativa da Steam.".to_string())?;
+    let path = root
+        .join("userdata")
+        .join(account)
+        .join("config")
+        .join("localconfig.vdf");
+    if !path.is_file() {
+        return Err(
+            "Não foi possível encontrar as configurações locais da conta ativa da Steam.".into(),
+        );
+    }
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn steam_install_dir() -> Result<PathBuf, String> {
+    let registry_path = registry_string_value(r"HKCU\Software\Valve\Steam", "SteamPath")
+        .or_else(|| registry_string_value(r"HKCU\Software\Valve\Steam", "InstallPath"))
+        .or_else(|| registry_string_value(r"HKCU\Software\Wow6432Node\Valve\Steam", "InstallPath"));
+    let mut candidates = registry_path
+        .map(PathBuf::from)
+        .into_iter()
+        .collect::<Vec<_>>();
+    if let Some(program_files) = std::env::var_os("ProgramFiles(x86)") {
+        candidates.push(PathBuf::from(program_files).join("Steam"));
+    }
+    if let Some(program_files) = std::env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(program_files).join("Steam"));
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.join("steam.exe").is_file())
+        .ok_or_else(|| "Não foi possível localizar a instalação da Steam.".into())
+}
+
+#[cfg(windows)]
+fn registry_string_value(key: &str, name: &str) -> Option<String> {
+    let output = Command::new("reg.exe")
+        .args(["query", key, "/v", name])
+        .creation_flags(0x08000000)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            let marker = line.find("REG_SZ")?;
+            let value = line[marker + "REG_SZ".len()..].trim();
+            (!value.is_empty()).then(|| value.to_string())
+        })
+}
+
+#[cfg(windows)]
+fn most_recent_steam_account_id(input: &str) -> Option<String> {
+    let account_pattern =
+        Regex::new(r#"(?is)"(?P<steam_id>\d{17})"\s*\{(?P<body>[^{}]*)\}"#).ok()?;
+    let timestamp_pattern = Regex::new(r#"(?i)"timestamp"\s*"(?P<timestamp>\d+)""#).ok()?;
+    let most_recent_pattern = Regex::new(r#"(?i)"MostRecent"\s*"1""#).ok()?;
+    let mut selected = None;
+
+    for account in account_pattern.captures_iter(input) {
+        let steam_id = account.name("steam_id")?.as_str().parse::<u64>().ok()?;
+        let body = account.name("body")?.as_str();
+        if most_recent_pattern.is_match(body) {
+            return steam_id_to_account_id(steam_id);
+        }
+        let timestamp = timestamp_pattern
+            .captures(body)
+            .and_then(|capture| capture.name("timestamp"))
+            .and_then(|capture| capture.as_str().parse::<u64>().ok())
+            .unwrap_or_default();
+        if selected.is_none_or(|(_, selected_timestamp)| timestamp > selected_timestamp) {
+            selected = Some((steam_id, timestamp));
+        }
+    }
+
+    selected.and_then(|(steam_id, _)| steam_id_to_account_id(steam_id))
+}
+
+#[cfg(windows)]
+fn steam_id_to_account_id(steam_id: u64) -> Option<String> {
+    steam_id
+        .checked_sub(76_561_197_960_265_728)
+        .filter(|account_id| *account_id > 0)
+        .map(|account_id| account_id.to_string())
+}
+
+#[cfg(windows)]
+fn active_steam_account_id() -> Option<String> {
+    let output = Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Valve\Steam\ActiveProcess",
+            "/v",
+            "ActiveUser",
+        ])
+        .creation_flags(0x08000000)
+        .output()
+        .ok()?;
+    let value = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            let marker = line.find("REG_DWORD")?;
+            Some(line[marker + "REG_DWORD".len()..].trim().to_string())
+        })?;
+    u32::from_str_radix(value.strip_prefix("0x").unwrap_or(&value), 16)
+        .ok()
+        .filter(|account_id| *account_id > 0)
+        .map(|account_id| account_id.to_string())
+}
+
+#[cfg(windows)]
+fn single_steam_account_id(root: &Path) -> Option<String> {
+    let mut accounts = fs::read_dir(root.join("userdata"))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let account = entry.file_name().to_string_lossy().into_owned();
+            account
+                .parse::<u32>()
+                .ok()
+                .filter(|account_id| *account_id > 0)
+                .filter(|_| {
+                    entry
+                        .path()
+                        .join("config")
+                        .join("localconfig.vdf")
+                        .is_file()
+                })
+                .map(|_| account)
+        });
+    let account = accounts.next()?;
+    accounts.next().is_none().then_some(account)
+}
+
+#[cfg(windows)]
+fn steam_client_is_running() -> Result<bool, String> {
+    let output = Command::new("tasklist.exe")
+        .args(["/FI", "IMAGENAME eq steam.exe", "/NH"])
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|_| "Não foi possível verificar se a Steam está aberta.".to_string())?;
+    if !output.status.success() {
+        return Err("Não foi possível verificar se a Steam está aberta.".into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .to_ascii_lowercase()
+        .contains("steam.exe"))
 }
 
 fn pz_optimization_launch_command(launch_file: &Path, no_steam_mode: bool) -> Option<String> {
@@ -2190,12 +2857,18 @@ fn notify_mods_install_complete(app: &AppHandle, count: usize) {
         .and_then(|settings| settings.language)
         .is_some_and(|language| language == "pt-BR");
     let (title, body) = match (is_portuguese, count) {
-        (true, 1) => ("Mods instalados", "1 mod foi instalado ou atualizado.".to_string()),
+        (true, 1) => (
+            "Mods instalados",
+            "1 mod foi instalado ou atualizado.".to_string(),
+        ),
         (true, count) => (
             "Mods instalados",
             format!("{count} mods foram instalados ou atualizados."),
         ),
-        (false, 1) => ("Mods installed", "1 mod was installed or updated.".to_string()),
+        (false, 1) => (
+            "Mods installed",
+            "1 mod was installed or updated.".to_string(),
+        ),
         (false, count) => (
             "Mods installed",
             format!("{count} mods were installed or updated."),
@@ -3709,6 +4382,8 @@ pub fn run() {
             set_mod_activation_options,
             set_close_launcher_on_game_start,
             set_no_steam_mode,
+            set_launch_via_steam,
+            set_launch_integrations_enabled,
             set_launcher_font_size,
             close_launcher,
             set_mods_dir,
