@@ -11,6 +11,7 @@ const english: Record<string, string> = {
   "A Steam foi reaberta antes de salvar as opções. Tente novamente.": "Steam was reopened before the options were saved. Try again.",
   "Não foi possível iniciar o jogo.": "Could not launch the game.",
   "Não foi possível carregar o estado do launcher.": "Could not load launcher status.",
+  "Não foi possível atualizar o servidor favorito do Project Zomboid.": "Could not add the Project Zomboid server to Favorites.",
   "Não foi possível verificar se o jogo está em execução.": "Could not check whether the game is running.",
   "Não foi possível encerrar o jogo. Tente novamente.": "Could not force close the game. Try again.",
   "O Project Zomboid já está em execução.": "Project Zomboid is already running.",

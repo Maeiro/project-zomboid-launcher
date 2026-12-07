@@ -22,6 +22,7 @@ use reqwest::{
     Client, Response, StatusCode, Url,
     header::{CONTENT_RANGE, CONTENT_TYPE, RANGE},
 };
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -44,6 +45,10 @@ const DISK_MARGIN: u64 = 512 * 1024 * 1024;
 const MODS_DISK_MARGIN: u64 = 64 * 1024 * 1024;
 const MAX_MOD_INFO_SIZE: u64 = 1024 * 1024;
 const PROGRESS_EVENT: &str = "install-progress";
+const COMMUNITY_SERVER_NAME: &str = "Maeiro";
+const COMMUNITY_SERVER_HOST: &str = "maeiro.ddns.net";
+const COMMUNITY_SERVER_PORT: u16 = 16261;
+const COMMUNITY_SERVER_PASSWORD: &str = "batata";
 
 #[derive(Default)]
 pub struct InstallControl {
@@ -1709,6 +1714,85 @@ fn user_mods_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .home_dir()
         .map_err(|_| "Não foi possível encontrar o perfil do usuário.".to_string())?;
     Ok(home.join("Zomboid").join("mods"))
+}
+
+fn ensure_server_favorite(database_path: &Path) -> Result<(), String> {
+    let mut connection = Connection::open(database_path).map_err(|_| {
+        "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
+    })?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|_| {
+            "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
+        })?;
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS server (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                ip TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                serverPassword TEXT,
+                description TEXT,
+                mods TEXT,
+                icon BLOB,
+                banner BLOB,
+                panelBackground BLOB,
+                screenBackground BLOB,
+                lastOnline TEXT,
+                lastDataUpdate TEXT
+            );",
+        )
+        .map_err(|_| {
+            "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
+        })?;
+
+    let transaction = connection.transaction().map_err(|_| {
+        "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
+    })?;
+    transaction
+        .execute(
+            "INSERT INTO server (name, ip, port, serverPassword)
+             SELECT ?1, ?2, ?3, ?4
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM server
+                 WHERE lower(trim(ip)) = lower(?2) AND port = ?3
+             )",
+            params![
+                COMMUNITY_SERVER_NAME,
+                COMMUNITY_SERVER_HOST,
+                COMMUNITY_SERVER_PORT,
+                COMMUNITY_SERVER_PASSWORD
+            ],
+        )
+        .map_err(|_| {
+            "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
+        })?;
+    transaction.commit().map_err(|_| {
+        "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
+    })
+}
+
+fn ensure_community_server(home_dir: &Path) -> Result<(), String> {
+    let database_dir = home_dir.join("Zomboid").join("db");
+    fs::create_dir_all(&database_dir).map_err(|_| {
+        "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
+    })?;
+
+    for database_name in ["ServerList.db", "ServerListSteam.db"] {
+        ensure_server_favorite(&database_dir.join(database_name))?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn ensure_community_server_for_user(app: AppHandle) -> Result<(), String> {
+    let home_dir = app
+        .path()
+        .home_dir()
+        .map_err(|_| "Não foi possível encontrar o perfil do usuário.".to_string())?;
+    ensure_community_server(&home_dir)
 }
 
 fn selected_launch_script(app: &AppHandle) -> Result<PathBuf, String> {
@@ -4518,6 +4602,7 @@ pub fn run() {
         })
         .manage(InstallControl::default())
         .invoke_handler(tauri::generate_handler![
+            ensure_community_server_for_user,
             get_status,
             get_running_game_processes,
             force_stop_game,

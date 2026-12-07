@@ -540,6 +540,12 @@ function App() {
       else unlisten = stop;
     });
 
+    void invoke("ensure_community_server_for_user").catch(() => {
+      if (disposed) return;
+      setMessage("Não foi possível atualizar o servidor favorito do Project Zomboid.");
+      setMessageType("error");
+    });
+
     refreshStatus().catch(() => {
       setMessage("Não foi possível carregar o estado do launcher.");
       setMessageType("error");
