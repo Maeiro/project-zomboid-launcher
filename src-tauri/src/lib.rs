@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -162,6 +162,10 @@ struct ModInstallSummary {
     name: String,
     version: Option<String>,
     supported_builds: Vec<String>,
+    #[serde(default)]
+    available_mod_ids: Vec<String>,
+    #[serde(default)]
+    active_mod_ids: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -221,6 +225,7 @@ struct RemoteModArchive {
     sha256: String,
     id: String,
     name: String,
+    active_mod_ids: Vec<String>,
     file_id: String,
 }
 
@@ -240,6 +245,8 @@ struct DistributionManifestMod {
     archive_file: String,
     archive_size: u64,
     sha256: String,
+    #[serde(default)]
+    active_mod_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -301,6 +308,16 @@ struct ModInfoFields {
     version: Option<String>,
     poster: Option<String>,
     icon: Option<String>,
+    require: Vec<String>,
+    load_mod_after: Vec<String>,
+    load_mod_before: Vec<String>,
+}
+
+#[derive(Default)]
+struct ModLoadOrderRules {
+    require: Vec<String>,
+    after: Vec<String>,
+    before: Vec<String>,
 }
 
 struct ModPackage {
@@ -869,6 +886,7 @@ fn launch_game_inner(app: AppHandle, restart_steam: bool) -> Result<(), String> 
         if !running_game_processes(&install_dir)?.is_empty() {
             return Err("O Project Zomboid já está em execução.".into());
         }
+        normalize_active_mod_order(&user_mods_dir(&app)?)?;
         #[cfg(windows)]
         {
             let integrations = detect_launch_integrations(&install_dir);
@@ -888,6 +906,7 @@ fn launch_game_inner(app: AppHandle, restart_steam: bool) -> Result<(), String> 
     if !running_game_processes(&install_dir)?.is_empty() {
         return Err("O Project Zomboid já está em execução.".into());
     }
+    normalize_active_mod_order(&user_mods_dir(&app)?)?;
 
     let launch_script = selected_launch_script(&app)?;
     let (launch_file, working_dir) = if launch_script.is_file() {
@@ -2023,11 +2042,41 @@ fn update_active_mods(
     package_mods: &[ModInstallSummary],
     append: bool,
 ) -> Result<usize, String> {
-    let mod_ids = package_mods
+    let package_ids = package_mods
         .iter()
-        .map(|mod_info| mod_info.id.clone())
+        .flat_map(|mod_info| {
+            if mod_info.active_mod_ids.is_empty() {
+                vec![mod_info.id.clone()]
+            } else {
+                mod_info.active_mod_ids.clone()
+            }
+        })
         .collect::<Vec<_>>();
-    update_active_mod_ids(mods_dir, &mod_ids, append)
+    let mut mod_ids = if append {
+        read_active_mod_ids(mods_dir)?
+    } else {
+        Vec::new()
+    };
+    let mut seen = mod_ids
+        .iter()
+        .map(|id| id.to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+    for id in package_ids {
+        if seen.insert(id.to_ascii_lowercase()) {
+            mod_ids.push(id);
+        }
+    }
+    let mod_ids = order_active_mod_ids(mods_dir, &mod_ids);
+    update_active_mod_ids(mods_dir, &mod_ids, false)
+}
+
+fn same_mod_ids(left: &[String], right: &[String]) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|id| {
+            right
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(id))
+        })
 }
 
 fn update_active_mod_ids(
@@ -2060,6 +2109,28 @@ fn update_active_mod_ids(
     Ok(updated.1)
 }
 
+fn read_active_mod_ids(mods_dir: &Path) -> Result<Vec<String>, String> {
+    let path = mods_dir.join("default.txt");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let contents = fs::read_to_string(path)
+        .map_err(|_| "Não foi possível ler a lista ativa de mods do jogo.".to_string())?;
+    active_mod_ids_from_contents(&contents)
+}
+
+fn normalize_active_mod_order(mods_dir: &Path) -> Result<(), String> {
+    if !mods_dir.join("default.txt").is_file() {
+        return Ok(());
+    }
+    let current = read_active_mod_ids(mods_dir)?;
+    let ordered = order_active_mod_ids(mods_dir, &current);
+    if current != ordered {
+        update_active_mod_ids(mods_dir, &ordered, false)?;
+    }
+    Ok(())
+}
+
 fn activate_package_mods(
     settings: &Settings,
     mods_dir: &Path,
@@ -2087,6 +2158,39 @@ fn replace_active_mod_ids(
     append: bool,
 ) -> Result<(String, usize), String> {
     let lines = contents.split_inclusive('\n').collect::<Vec<_>>();
+    let (opening, closing) = active_mod_section_bounds(&lines)?;
+    let body = &lines[opening + 1..closing];
+
+    let mut active_ids = Vec::new();
+    let mut seen = HashSet::new();
+    if append {
+        for line in body {
+            if let Some(id) = active_mod_id(line) {
+                add_active_mod(&mut active_ids, &mut seen, id)?;
+            }
+        }
+    }
+    for id in mod_ids {
+        add_active_mod(&mut active_ids, &mut seen, id)?;
+    }
+
+    render_active_mod_ids(contents, &lines, opening, closing, body, active_ids)
+}
+
+fn active_mod_ids_from_contents(contents: &str) -> Result<Vec<String>, String> {
+    let lines = contents.split_inclusive('\n').collect::<Vec<_>>();
+    let (opening, closing) = active_mod_section_bounds(&lines)?;
+    let mut active_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for line in &lines[opening + 1..closing] {
+        if let Some(id) = active_mod_id(line) {
+            add_active_mod(&mut active_ids, &mut seen, id)?;
+        }
+    }
+    Ok(active_ids)
+}
+
+fn active_mod_section_bounds(lines: &[&str]) -> Result<(usize, usize), String> {
     let mods_section = lines
         .iter()
         .position(|line| line.trim() == "mods")
@@ -2107,21 +2211,17 @@ fn replace_active_mod_ids(
     }
     let closing = closing
         .ok_or_else(|| "A lista ativa de mods do jogo tem um formato inválido.".to_string())?;
+    Ok((opening, closing))
+}
 
-    let body = &lines[opening + 1..closing];
-    let mut active_ids = Vec::new();
-    let mut seen = HashSet::new();
-    if append {
-        for line in body {
-            if let Some(id) = active_mod_id(line) {
-                add_active_mod(&mut active_ids, &mut seen, id)?;
-            }
-        }
-    }
-    for id in mod_ids {
-        add_active_mod(&mut active_ids, &mut seen, id)?;
-    }
-
+fn render_active_mod_ids(
+    contents: &str,
+    lines: &[&str],
+    opening: usize,
+    closing: usize,
+    body: &[&str],
+    active_ids: Vec<String>,
+) -> Result<(String, usize), String> {
     let newline = if contents.contains("\r\n") {
         "\r\n"
     } else {
@@ -2150,6 +2250,200 @@ fn replace_active_mod_ids(
     }
     updated.push_str(&lines[closing..].concat());
     Ok((updated, active_ids.len()))
+}
+
+fn order_active_mod_ids(mods_dir: &Path, mod_ids: &[String]) -> Vec<String> {
+    if mod_ids.len() < 2 {
+        return mod_ids.to_vec();
+    }
+
+    let rules = read_active_mod_order_rules(mods_dir, mod_ids);
+    let mut outgoing = vec![HashSet::<usize>::new(); mod_ids.len()];
+    let mut incoming_count = vec![0usize; mod_ids.len()];
+
+    for (index, mod_id) in mod_ids.iter().enumerate() {
+        let Some(rule) = rules.get(&mod_id.to_ascii_lowercase()) else {
+            continue;
+        };
+        for requirement in &rule.require {
+            if let Some(required_index) = mod_id_reference_index(mod_ids, requirement) {
+                add_load_order_edge(required_index, index, &mut outgoing, &mut incoming_count);
+            }
+        }
+        for after in &rule.after {
+            if let Some(after_index) = mod_id_reference_index(mod_ids, after) {
+                add_load_order_edge(after_index, index, &mut outgoing, &mut incoming_count);
+            }
+        }
+        for before in &rule.before {
+            if let Some(before_index) = mod_id_reference_index(mod_ids, before) {
+                add_load_order_edge(index, before_index, &mut outgoing, &mut incoming_count);
+            }
+        }
+    }
+
+    let mut available = BTreeSet::new();
+    for (index, incoming) in incoming_count.iter().enumerate() {
+        if *incoming == 0 {
+            available.insert(index);
+        }
+    }
+
+    let mut ordered_indices = Vec::with_capacity(mod_ids.len());
+    let mut included = vec![false; mod_ids.len()];
+    while let Some(index) = available.pop_first() {
+        included[index] = true;
+        ordered_indices.push(index);
+        for dependent in &outgoing[index] {
+            incoming_count[*dependent] -= 1;
+            if incoming_count[*dependent] == 0 {
+                available.insert(*dependent);
+            }
+        }
+    }
+
+    for (index, was_included) in included.into_iter().enumerate() {
+        if !was_included {
+            ordered_indices.push(index);
+        }
+    }
+    ordered_indices
+        .into_iter()
+        .map(|index| mod_ids[index].clone())
+        .collect()
+}
+
+fn add_load_order_edge(
+    dependency: usize,
+    dependent: usize,
+    outgoing: &mut [HashSet<usize>],
+    incoming_count: &mut [usize],
+) {
+    if dependency != dependent && outgoing[dependency].insert(dependent) {
+        incoming_count[dependent] += 1;
+    }
+}
+
+fn mod_id_reference_index(mod_ids: &[String], reference: &str) -> Option<usize> {
+    if let Some(index) = mod_ids
+        .iter()
+        .position(|mod_id| mod_id.eq_ignore_ascii_case(reference))
+    {
+        return Some(index);
+    }
+    let reference_tail = reference.rsplit('/').next().unwrap_or(reference);
+    let matches = mod_ids
+        .iter()
+        .enumerate()
+        .filter(|(_, mod_id)| {
+            mod_id
+                .rsplit('/')
+                .next()
+                .unwrap_or(mod_id)
+                .eq_ignore_ascii_case(reference_tail)
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [index] => Some(*index),
+        _ => None,
+    }
+}
+
+fn read_active_mod_order_rules(
+    mods_dir: &Path,
+    active_mod_ids: &[String],
+) -> HashMap<String, ModLoadOrderRules> {
+    let Ok(root) = fs::canonicalize(mods_dir) else {
+        return HashMap::new();
+    };
+    let Ok(mod_entries) = fs::read_dir(&root) else {
+        return HashMap::new();
+    };
+    let mut rules = HashMap::<String, ModLoadOrderRules>::new();
+
+    for mod_entry in mod_entries.flatten() {
+        if !mod_entry
+            .file_type()
+            .is_ok_and(|file_type| file_type.is_dir())
+        {
+            continue;
+        }
+        let Ok(mod_dir) = fs::canonicalize(mod_entry.path()) else {
+            continue;
+        };
+        if !mod_dir.starts_with(&root) {
+            continue;
+        }
+        let folder_name = mod_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let mut candidates = vec![mod_dir.join("common/mod.info"), mod_dir.join("mod.info")];
+        if let Ok(version_entries) = fs::read_dir(&mod_dir) {
+            for version_entry in version_entries.flatten() {
+                if !version_entry
+                    .file_type()
+                    .is_ok_and(|file_type| file_type.is_dir())
+                {
+                    continue;
+                }
+                let version = version_entry.file_name().to_string_lossy().into_owned();
+                if is_version_folder(&version) {
+                    candidates.push(version_entry.path().join("common/mod.info"));
+                    candidates.push(version_entry.path().join("mod.info"));
+                }
+            }
+        }
+
+        for candidate in candidates {
+            let Ok(canonical_file) = fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if !canonical_file.starts_with(&mod_dir) || !canonical_file.is_file() {
+                continue;
+            }
+            let Ok(relative) = canonical_file.strip_prefix(&mod_dir) else {
+                continue;
+            };
+            let components = relative
+                .components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(value) => value.to_str(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if mod_info_location(&components).is_none() {
+                continue;
+            }
+            let Ok(contents) = fs::read_to_string(canonical_file) else {
+                continue;
+            };
+            let fields = parse_mod_info_fields(&contents);
+            let mod_id = fields.id.as_deref().unwrap_or(folder_name);
+            let Some(index) = mod_id_reference_index(active_mod_ids, mod_id) else {
+                continue;
+            };
+            let entry = rules
+                .entry(active_mod_ids[index].to_ascii_lowercase())
+                .or_default();
+            extend_unique_mod_ids(&mut entry.require, &fields.require);
+            extend_unique_mod_ids(&mut entry.after, &fields.load_mod_after);
+            extend_unique_mod_ids(&mut entry.before, &fields.load_mod_before);
+        }
+    }
+    rules
+}
+
+fn extend_unique_mod_ids(target: &mut Vec<String>, values: &[String]) {
+    for value in values {
+        if !target
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(value))
+        {
+            target.push(value.clone());
+        }
+    }
 }
 
 fn active_mod_id(line: &str) -> Option<&str> {
@@ -2489,9 +2783,11 @@ fn read_installed_mod_info(
     let summary = ModInstallSummary {
         folder_name,
         id: id.clone(),
-        name: fields.name.unwrap_or(id),
+        name: fields.name.unwrap_or_else(|| id.clone()),
         version: fields.version,
         supported_builds: supported_builds.into_iter().collect(),
+        available_mod_ids: vec![id.clone()],
+        active_mod_ids: vec![id],
     };
     Ok(Some((summary, thumbnail)))
 }
@@ -3159,15 +3455,37 @@ async fn install_mods_inner(
                 name: remote_mod.name.clone(),
                 version: None,
                 supported_builds: Vec::new(),
+                available_mod_ids: vec![remote_mod.id.clone()],
+                active_mod_ids: remote_mod.active_mod_ids.clone(),
             });
             let is_installed =
                 package_mods_are_installed(&mods_dir, std::slice::from_ref(&expected_summary))?;
             let has_same_archive = installed_hashes
                 .get(&key)
                 .is_some_and(|hash| hash.eq_ignore_ascii_case(&remote_mod.sha256));
+            let same_activation = previous.is_some_and(|previous| {
+                same_mod_ids(&previous.active_mod_ids, &remote_mod.active_mod_ids)
+            });
             if has_same_archive && is_installed {
-                if let Some(previous) = previous {
-                    summaries.insert(key, previous.clone());
+                if let Some(previous) = previous.filter(|previous| {
+                    remote_mod.active_mod_ids.iter().all(|id| {
+                        let available_ids = if previous.available_mod_ids.is_empty() {
+                            std::slice::from_ref(&previous.id)
+                        } else {
+                            &previous.available_mod_ids
+                        };
+                        available_ids
+                            .iter()
+                            .any(|available| available.eq_ignore_ascii_case(id))
+                    })
+                }) {
+                    if same_activation {
+                        summaries.insert(key, previous.clone());
+                        continue;
+                    }
+                    let mut updated = previous.clone();
+                    updated.active_mod_ids = remote_mod.active_mod_ids.clone();
+                    summaries.insert(key, updated);
                     continue;
                 }
             }
@@ -3242,7 +3560,19 @@ async fn install_mods_inner(
                 .ok_or_else(|| {
                     "O tamanho extraído dos mods excede o limite suportado.".to_string()
                 })?;
-            let summary = package.mods.into_iter().next().unwrap();
+            let mut summary = package.mods.into_iter().next().unwrap();
+            if remote_mod.active_mod_ids.iter().any(|id| {
+                !summary
+                    .available_mod_ids
+                    .iter()
+                    .any(|available| available.eq_ignore_ascii_case(id))
+            }) {
+                return Err(format!(
+                    "O manifesto seleciona uma variante que não existe no ZIP de {}.",
+                    remote_mod.folder_name
+                ));
+            }
+            summary.active_mod_ids = remote_mod.active_mod_ids.clone();
             summaries.insert(remote_mod.folder_name.to_ascii_lowercase(), summary.clone());
             pending_install.push((archive_path.clone(), summary));
             downloaded_parts.push(archive_path);
@@ -3445,6 +3775,7 @@ async fn fetch_remote_mods_manifest(app: &AppHandle) -> Result<RemoteModsManifes
     for item in manifest.mods {
         let folder_key = item.folder_name.to_ascii_lowercase();
         let archive_key = item.archive_file.to_ascii_lowercase();
+        let mut activation_ids = HashSet::new();
         if !is_safe_mod_folder_name(&item.folder_name)
             || !is_safe_distribution_file_name(&item.archive_file)
             || !item
@@ -3454,6 +3785,11 @@ async fn fetch_remote_mods_manifest(app: &AppHandle) -> Result<RemoteModsManifes
             || item.archive_size == 0
             || !folders.insert(folder_key)
             || !names.insert(archive_key)
+            || item.active_mod_ids.iter().any(|id| {
+                id.trim().is_empty()
+                    || id.chars().any(char::is_control)
+                    || !activation_ids.insert(id.to_ascii_lowercase())
+            })
         {
             return Err("O manifesto contém nomes ou hashes de mods inválidos.".into());
         }
@@ -3495,12 +3831,18 @@ async fn fetch_remote_mods_manifest(app: &AppHandle) -> Result<RemoteModsManifes
                 item.folder_name
             ));
         }
+        let active_mod_ids = if item.active_mod_ids.is_empty() {
+            vec![item.id.clone()]
+        } else {
+            item.active_mod_ids
+        };
         mods.push(RemoteModArchive {
             folder_name: item.folder_name,
             archive_size: item.archive_size,
             sha256: item.sha256,
             id: item.id,
             name: item.name,
+            active_mod_ids,
             file_id: file.id.clone(),
         });
     }
@@ -3687,6 +4029,15 @@ fn inspect_mod_archive(path: &Path) -> Result<ModPackage, String> {
         let key = summary.folder_name.to_ascii_lowercase();
 
         if let Some((current_location, current_summary)) = mods.get_mut(&key) {
+            let mut available_mod_ids = current_summary.available_mod_ids.clone();
+            for variant_id in &summary.available_mod_ids {
+                if !available_mod_ids
+                    .iter()
+                    .any(|current| current.eq_ignore_ascii_case(variant_id))
+                {
+                    available_mod_ids.push(variant_id.clone());
+                }
+            }
             if let Some(build) = location.build_name() {
                 if !current_summary.supported_builds.contains(&build) {
                     current_summary.supported_builds.push(build);
@@ -3695,8 +4046,12 @@ fn inspect_mod_archive(path: &Path) -> Result<ModPackage, String> {
             }
             if prefers_mod_info(&location, current_location) {
                 summary.supported_builds = current_summary.supported_builds.clone();
+                summary.available_mod_ids = available_mod_ids;
+                summary.active_mod_ids = vec![summary.id.clone()];
                 *current_location = location;
                 *current_summary = summary;
+            } else {
+                current_summary.available_mod_ids = available_mod_ids;
             }
         } else {
             summary.supported_builds = location.build_name().into_iter().collect();
@@ -3706,7 +4061,10 @@ fn inspect_mod_archive(path: &Path) -> Result<ModPackage, String> {
 
     let mods = mods
         .into_values()
-        .map(|(_, summary)| summary)
+        .map(|(_, mut summary)| {
+            summary.active_mod_ids = vec![summary.id.clone()];
+            summary
+        })
         .collect::<Vec<_>>();
     if mods
         .iter()
@@ -3840,9 +4198,11 @@ fn parse_mod_info(contents: &str, folder_name: String) -> ModInstallSummary {
     ModInstallSummary {
         folder_name,
         id: id.clone(),
-        name: fields.name.unwrap_or(id),
+        name: fields.name.unwrap_or_else(|| id.clone()),
         version: fields.version,
         supported_builds: Vec::new(),
+        available_mod_ids: vec![id.clone()],
+        active_mod_ids: vec![id],
     }
 }
 
@@ -3862,11 +4222,23 @@ fn parse_mod_info_fields(contents: &str) -> ModInfoFields {
             "modversion" => fields.version = Some(value.to_string()),
             "poster" => fields.poster = Some(value.to_string()),
             "icon" => fields.icon = Some(value.to_string()),
+            "require" => fields.require.extend(parse_mod_id_list(value)),
+            "loadmodafter" => fields.load_mod_after.extend(parse_mod_id_list(value)),
+            "loadmodbefore" => fields.load_mod_before.extend(parse_mod_id_list(value)),
             _ => {}
         }
     }
 
     fields
+}
+
+fn parse_mod_id_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn extract_mod_archive<F>(
