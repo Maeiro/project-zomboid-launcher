@@ -619,6 +619,7 @@ button:focus-visible {
 .launch-mode-option span { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
 .launch-mode-option b { font-size: calc(14px * var(--font-scale)); font-weight: 600; }
 .launch-mode-option small { color: #aab5ae; font-size: calc(13px * var(--font-scale)); line-height: 1.55; }
+.launch-mode-integration-note { display: block; margin: 12px 0 0 24px; color: #8f9a92; font-size: calc(13px * var(--font-scale)); line-height: 1.45; }
 .launch-mode-option input:disabled { cursor: default; }
 
 .primary-button {

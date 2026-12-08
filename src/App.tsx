@@ -67,7 +67,8 @@ type LauncherSettings = {
   closeLauncherOnGameStart: boolean;
   noSteamMode: boolean;
   launchViaSteam: boolean;
-  launchIntegrationsEnabled: boolean;
+  pzOptimizationEnabled: boolean;
+  zombieBuddyEnabled: boolean;
   pzOptimizationDetected: boolean;
   zombieBuddyDetected: boolean;
 };
@@ -235,7 +236,8 @@ function App() {
           closeLauncherOnGameStart: false,
           noSteamMode: true,
           launchViaSteam: false,
-          launchIntegrationsEnabled: false,
+          pzOptimizationEnabled: false,
+          zombieBuddyEnabled: false,
           pzOptimizationDetected: false,
           zombieBuddyDetected: false,
         }
@@ -870,12 +872,20 @@ function App() {
     }
   }
 
-  async function saveLaunchIntegrationsEnabled(enabled: boolean) {
+  async function saveLaunchIntegrationEnabled(
+    integration: "pzOptimization" | "zombieBuddy",
+    enabled: boolean,
+  ) {
     setSettingsBusy(true);
     try {
-      const settings = await invoke<LauncherSettings>("set_launch_integrations_enabled", { enabled });
+      const settings = await invoke<LauncherSettings>("set_launch_integration_enabled", {
+        integration,
+        enabled,
+      });
       setLauncherSettings(settings);
-      setMessage("Opções PZOpt / ZombieBuddy atualizadas.");
+      setMessage(integration === "pzOptimization"
+        ? "Opção do PZ Optimization atualizada."
+        : "Opção do ZombieBuddy atualizada.");
       setMessageType("success");
     } catch (error) {
       setMessage(String(error));
@@ -1609,8 +1619,8 @@ function App() {
                   <label className="launch-mode-option launch-mode-integration-option">
                     <input
                       type="checkbox"
-                      checked={launcherSettings?.launchIntegrationsEnabled ?? false}
-                      onChange={(event) => void saveLaunchIntegrationsEnabled(event.target.checked)}
+                      checked={launcherSettings?.pzOptimizationEnabled ?? false}
+                      onChange={(event) => void saveLaunchIntegrationEnabled("pzOptimization", event.target.checked)}
                       disabled={
                         settingsBusy ||
                         busy ||
@@ -1618,25 +1628,45 @@ function App() {
                         appUpdating ||
                         gameIsRunning ||
                         previewMode ||
-                        !(launcherSettings?.pzOptimizationDetected || launcherSettings?.zombieBuddyDetected)
+                        !launcherSettings?.pzOptimizationDetected
                       }
                     />
                     <span>
-                      <b>{t("PZOpt / ZombieBuddy")}</b>
+                      <b>{t("PZ Optimization")}</b>
                       <small>
-                        {launcherSettings?.pzOptimizationDetected || launcherSettings?.zombieBuddyDetected ? (
-                          <>
-                            {t("Detected in game folder:")} {[
-                              launcherSettings.pzOptimizationDetected ? "PZ Optimization" : null,
-                              launcherSettings.zombieBuddyDetected ? "ZombieBuddy" : null,
-                          ].filter(Boolean).join(" + ")}. {t("A Steam será reiniciada com sua confirmação quando as opções de inicialização precisarem mudar.")}
-                          </>
-                        ) : (
-                          t("No PZOpt or ZombieBuddy files were detected in the game folder.")
-                        )}
+                        {launcherSettings?.pzOptimizationDetected
+                          ? t("Detected. Adds the PZOpt launcher to Steam launch options.")
+                          : t("No PZ Optimization files were detected in the selected game folder.")}
                       </small>
                     </span>
                   </label>
+                  <label className="launch-mode-option">
+                    <input
+                      type="checkbox"
+                      checked={launcherSettings?.zombieBuddyEnabled ?? false}
+                      onChange={(event) => void saveLaunchIntegrationEnabled("zombieBuddy", event.target.checked)}
+                      disabled={
+                        settingsBusy ||
+                        busy ||
+                        launching ||
+                        appUpdating ||
+                        gameIsRunning ||
+                        previewMode ||
+                        !launcherSettings?.zombieBuddyDetected
+                      }
+                    />
+                    <span>
+                      <b>{t("ZombieBuddy")}</b>
+                      <small>
+                        {launcherSettings?.zombieBuddyDetected
+                          ? t("Detected. Adds the ZombieBuddy agent to Steam launch options.")
+                          : t("No ZombieBuddy files were detected in the selected game folder.")}
+                      </small>
+                    </span>
+                  </label>
+                  <small className="launch-mode-integration-note">
+                    {t("A Steam será reiniciada com sua confirmação quando as opções de inicialização precisarem mudar.")}
+                  </small>
                   </div>,
                   document.body,
                 )}

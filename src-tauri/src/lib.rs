@@ -85,6 +85,10 @@ struct Settings {
     #[serde(default)]
     launch_integrations_enabled: Option<bool>,
     #[serde(default)]
+    pz_optimization_enabled: Option<bool>,
+    #[serde(default)]
+    zombie_buddy_enabled: Option<bool>,
+    #[serde(default)]
     font_size: Option<String>,
 }
 
@@ -128,7 +132,8 @@ struct LauncherSettingsSnapshot {
     close_launcher_on_game_start: bool,
     no_steam_mode: bool,
     launch_via_steam: bool,
-    launch_integrations_enabled: bool,
+    pz_optimization_enabled: bool,
+    zombie_buddy_enabled: bool,
     pz_optimization_detected: bool,
     zombie_buddy_detected: bool,
     font_size: String,
@@ -141,9 +146,25 @@ struct LaunchIntegrationDetection {
 }
 
 impl LaunchIntegrationDetection {
-    fn any(self) -> bool {
-        self.pz_optimization || self.zombie_buddy
+    fn enabled(self, settings: &Settings) -> LaunchIntegrationPreferences {
+        let legacy_enabled = settings.launch_integrations_enabled;
+        LaunchIntegrationPreferences {
+            pz_optimization: settings
+                .pz_optimization_enabled
+                .or(legacy_enabled)
+                .unwrap_or(self.pz_optimization),
+            zombie_buddy: settings
+                .zombie_buddy_enabled
+                .or(legacy_enabled)
+                .unwrap_or(self.zombie_buddy),
+        }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LaunchIntegrationPreferences {
+    pz_optimization: bool,
+    zombie_buddy: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -499,9 +520,8 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
         close_launcher_on_game_start: settings.close_launcher_on_game_start.unwrap_or(false),
         no_steam_mode: settings.no_steam_mode.unwrap_or(true),
         launch_via_steam: settings.launch_via_steam.unwrap_or(false),
-        launch_integrations_enabled: settings
-            .launch_integrations_enabled
-            .unwrap_or_else(|| launch_integrations.any()),
+        pz_optimization_enabled: launch_integrations.enabled(&settings).pz_optimization,
+        zombie_buddy_enabled: launch_integrations.enabled(&settings).zombie_buddy,
         pz_optimization_detected: launch_integrations.pz_optimization,
         zombie_buddy_detected: launch_integrations.zombie_buddy,
         font_size: settings
@@ -569,12 +589,17 @@ fn set_launch_via_steam(app: AppHandle, enabled: bool) -> Result<LauncherSetting
 }
 
 #[tauri::command]
-fn set_launch_integrations_enabled(
+fn set_launch_integration_enabled(
     app: AppHandle,
+    integration: String,
     enabled: bool,
 ) -> Result<LauncherSettingsSnapshot, String> {
     let mut settings = read_settings(&app)?;
-    settings.launch_integrations_enabled = Some(enabled);
+    match integration.as_str() {
+        "pzOptimization" => settings.pz_optimization_enabled = Some(enabled),
+        "zombieBuddy" => settings.zombie_buddy_enabled = Some(enabled),
+        _ => return Err("Selecione uma integração de inicialização válida.".into()),
+    }
     write_settings(&app, &settings)?;
     get_launcher_settings(app)
 }
@@ -890,11 +915,13 @@ fn launch_game_inner(app: AppHandle, restart_steam: bool) -> Result<(), String> 
         #[cfg(windows)]
         {
             let integrations = detect_launch_integrations(&install_dir);
-            let enabled = settings
-                .launch_integrations_enabled
-                .unwrap_or_else(|| integrations.any());
+            let enabled = integrations.enabled(&settings);
             prepare_steam_launch_options(
-                &install_dir, integrations, enabled, no_steam_mode, restart_steam,
+                &install_dir,
+                integrations,
+                enabled,
+                no_steam_mode,
+                restart_steam,
             )?;
         }
         return launch_via_steam(no_steam_mode);
@@ -1017,7 +1044,7 @@ fn detect_launch_integrations(install_dir: &Path) -> LaunchIntegrationDetection 
 fn prepare_steam_launch_options(
     install_dir: &Path,
     integrations: LaunchIntegrationDetection,
-    enabled: bool,
+    enabled: LaunchIntegrationPreferences,
     no_steam_mode: bool,
     restart_steam: bool,
 ) -> Result<(), String> {
@@ -1083,13 +1110,13 @@ fn compose_steam_launch_options(
     current: &str,
     install_dir: &Path,
     integrations: LaunchIntegrationDetection,
-    enabled: bool,
+    enabled: LaunchIntegrationPreferences,
     no_steam_mode: bool,
 ) -> Result<String, String> {
     let without_pzopt = remove_pzopt_launch_wrapper(current)?;
     let without_zombie_buddy = remove_zombie_buddy_launch_options(&without_pzopt);
     let mut options = remove_no_steam_launch_option(&without_zombie_buddy);
-    if enabled && integrations.pz_optimization {
+    if enabled.pz_optimization && integrations.pz_optimization {
         let tokens = command_line_tokens(&options);
         if let Some(command_index) = tokens
             .iter()
@@ -1118,7 +1145,7 @@ fn compose_steam_launch_options(
         );
     }
 
-    if enabled && integrations.zombie_buddy {
+    if enabled.zombie_buddy && integrations.zombie_buddy {
         if !options.is_empty() {
             options.push(' ');
         }
@@ -4986,7 +5013,7 @@ pub fn run() {
             set_close_launcher_on_game_start,
             set_no_steam_mode,
             set_launch_via_steam,
-            set_launch_integrations_enabled,
+            set_launch_integration_enabled,
             set_launcher_font_size,
             close_launcher,
             set_mods_dir,
@@ -5024,14 +5051,68 @@ mod tests {
             pz_optimization: true,
             zombie_buddy: true,
         };
+        let disabled = LaunchIntegrationPreferences::default();
         let path = Path::new(r"D:\SteamLibrary\steamapps\common\ProjectZomboid");
-        assert_eq!(compose_steam_launch_options(old, path, integrations, false, false).unwrap(), "");
-        assert_eq!(compose_steam_launch_options(&format!("{old} -debug"), path, integrations, false, false).unwrap(), "-debug");
-        let enabled = compose_steam_launch_options(old, path, integrations, true, false).unwrap();
-        assert!(enabled.contains(r"D:\SteamLibrary\steamapps\common\ProjectZomboid\pzopt-launch.cmd"));
+        assert_eq!(
+            compose_steam_launch_options(old, path, integrations, disabled, false).unwrap(),
+            ""
+        );
+        assert_eq!(
+            compose_steam_launch_options(
+                &format!("{old} -debug"),
+                path,
+                integrations,
+                disabled,
+                false
+            )
+            .unwrap(),
+            "-debug"
+        );
+        let enabled = compose_steam_launch_options(
+            old,
+            path,
+            integrations,
+            LaunchIntegrationPreferences {
+                pz_optimization: true,
+                zombie_buddy: true,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(
+            enabled.contains(r"D:\SteamLibrary\steamapps\common\ProjectZomboid\pzopt-launch.cmd")
+        );
         assert!(!enabled.contains(r"C:\Users\Maeiro\Games"));
         assert!(!enabled.contains("-nosteam"));
         assert!(enabled.ends_with("-agentlib:zbNative --"));
+
+        let pzopt_only = compose_steam_launch_options(
+            old,
+            path,
+            integrations,
+            LaunchIntegrationPreferences {
+                pz_optimization: true,
+                zombie_buddy: false,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(pzopt_only.contains("pzopt-launch.cmd"));
+        assert!(!pzopt_only.contains("-agentlib:zbNative"));
+
+        let zombie_buddy_only = compose_steam_launch_options(
+            old,
+            path,
+            integrations,
+            LaunchIntegrationPreferences {
+                pz_optimization: false,
+                zombie_buddy: true,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!zombie_buddy_only.contains("pzopt-launch.cmd"));
+        assert!(zombie_buddy_only.ends_with("-agentlib:zbNative --"));
     }
 
     #[cfg(windows)]
