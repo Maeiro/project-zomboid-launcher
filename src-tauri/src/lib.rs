@@ -365,6 +365,7 @@ struct ActiveModOrderInfo {
     category: String,
     rules: ModLoadOrderRules,
     content_dirs: Vec<PathBuf>,
+    has_metadata: bool,
 }
 
 struct ModPackage {
@@ -2362,7 +2363,7 @@ fn order_active_mod_ids(mods_dir: &Path, lua_dir: &Path, mod_ids: &[String]) -> 
         .iter()
         .map(|id| {
             info_by_id
-                .remove(&id.to_ascii_lowercase())
+                .remove(&normalize_mod_order_id(id))
                 .unwrap_or_else(|| ActiveModOrderInfo {
                     id: id.clone(),
                     name: id.clone(),
@@ -2396,7 +2397,8 @@ fn order_active_mod_ids(mods_dir: &Path, lua_dir: &Path, mod_ids: &[String]) -> 
 
     let game_language = read_game_language(lua_dir);
     for info in &mut infos {
-        if mlos_category_rank(&info.category) == MLOS_CATEGORY_ORDER.len() - 1 {
+        if info.has_metadata && mlos_category_rank(&info.category) == MLOS_CATEGORY_ORDER.len() - 1
+        {
             info.category = infer_mlos_category(info, &game_language);
         }
         if let Some(category) = &info.rules.category {
@@ -2419,40 +2421,27 @@ fn order_active_mod_ids(mods_dir: &Path, lua_dir: &Path, mod_ids: &[String]) -> 
     }
 
     let mut initial_order = (0..infos.len()).collect::<Vec<_>>();
-    initial_order.sort_by_key(|index| {
-        let info = &infos[*index];
-        let load_first = info.rules.load_first.unwrap_or_default();
-        let load_last = info.rules.load_last.unwrap_or_default();
-        let preorder = match info.id.as_str() {
-            "ModManager" => 1,
-            "ModManagerServer" => 2,
-            "modoptions" => 3,
-            _ => 10_000,
-        };
-        (
-            preorder,
-            u8::from(load_first != ModLoadPlacement::On),
-            u8::from(load_last == ModLoadPlacement::On),
-            mlos_category_rank(&info.category),
-            load_placement_rank(load_first),
-            2 - load_placement_rank(load_last),
-            info.id.to_ascii_lowercase(),
-        )
-    });
+    initial_order.sort_by(|left, right| compare_active_mod_order(*left, *right, &infos));
 
-    let mut ordered_indices = Vec::with_capacity(infos.len());
-    let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
-    for index in initial_order {
-        visit_active_mod(
-            index,
-            &infos,
-            mod_ids,
-            &mut visiting,
-            &mut visited,
-            &mut ordered_indices,
-        );
+    let mut dependencies = vec![Vec::new(); infos.len()];
+    for index in 0..infos.len() {
+        let mut required = infos[index].rules.require.clone();
+        extend_unique_mod_ids(&mut required, &infos[index].rules.after);
+        for reference in required {
+            if let Some(dependency) = mod_id_reference_index(mod_ids, &reference) {
+                add_active_mod_dependency(&mut dependencies[index], dependency);
+            }
+        }
     }
+    for index in 0..infos.len() {
+        for reference in &infos[index].rules.before {
+            if let Some(target) = mod_id_reference_index(mod_ids, reference) {
+                add_active_mod_dependency(&mut dependencies[target], index);
+            }
+        }
+    }
+
+    let ordered_indices = topological_active_mod_order(&dependencies, &initial_order);
 
     ordered_indices
         .into_iter()
@@ -2460,29 +2449,214 @@ fn order_active_mod_ids(mods_dir: &Path, lua_dir: &Path, mod_ids: &[String]) -> 
         .collect()
 }
 
-fn visit_active_mod(
-    index: usize,
+fn compare_active_mod_order(
+    left_index: usize,
+    right_index: usize,
     infos: &[ActiveModOrderInfo],
-    mod_ids: &[String],
-    visiting: &mut HashSet<usize>,
-    visited: &mut HashSet<usize>,
-    ordered: &mut Vec<usize>,
-) {
-    if visited.contains(&index) || !visiting.insert(index) {
-        return;
+) -> std::cmp::Ordering {
+    let left = &infos[left_index];
+    let right = &infos[right_index];
+    let preorder = |id: &str| match id {
+        "ModManager" => Some(1),
+        "ModManagerServer" => Some(2),
+        "modoptions" => Some(3),
+        _ => None,
+    };
+    let left_preorder = preorder(&left.id);
+    let right_preorder = preorder(&right.id);
+    if left_preorder.is_some() != right_preorder.is_some() {
+        return right_preorder.is_some().cmp(&left_preorder.is_some());
     }
-
-    let mut dependencies = infos[index].rules.require.clone();
-    extend_unique_mod_ids(&mut dependencies, &infos[index].rules.after);
-    for dependency in dependencies {
-        if let Some(dependency_index) = mod_id_reference_index(mod_ids, &dependency) {
-            visit_active_mod(dependency_index, infos, mod_ids, visiting, visited, ordered);
+    if let (Some(left), Some(right)) = (left_preorder, right_preorder) {
+        if left != right {
+            return left.cmp(&right);
         }
     }
 
-    visiting.remove(&index);
-    visited.insert(index);
-    ordered.push(index);
+    let left_first = left.rules.load_first.unwrap_or_default();
+    let right_first = right.rules.load_first.unwrap_or_default();
+    if left_first != right_first
+        && (left_first == ModLoadPlacement::On || right_first == ModLoadPlacement::On)
+    {
+        return load_placement_rank(left_first).cmp(&load_placement_rank(right_first));
+    }
+
+    let left_last = left.rules.load_last.unwrap_or_default();
+    let right_last = right.rules.load_last.unwrap_or_default();
+    if left_last != right_last
+        && (left_last == ModLoadPlacement::On || right_last == ModLoadPlacement::On)
+    {
+        return load_placement_rank(right_last).cmp(&load_placement_rank(left_last));
+    }
+
+    let category_order =
+        mlos_category_rank(&left.category).cmp(&mlos_category_rank(&right.category));
+    if category_order != std::cmp::Ordering::Equal {
+        return category_order;
+    }
+    let first_order = load_placement_rank(left_first).cmp(&load_placement_rank(right_first));
+    if first_order != std::cmp::Ordering::Equal {
+        return first_order;
+    }
+    let last_order = load_placement_rank(right_last).cmp(&load_placement_rank(left_last));
+    if last_order != std::cmp::Ordering::Equal {
+        return last_order;
+    }
+    if !left.has_metadata && !right.has_metadata {
+        return left_index.cmp(&right_index);
+    }
+
+    left.id
+        .to_ascii_lowercase()
+        .cmp(&right.id.to_ascii_lowercase())
+        .then_with(|| left_index.cmp(&right_index))
+}
+
+fn add_active_mod_dependency(dependencies: &mut Vec<usize>, dependency: usize) {
+    if !dependencies.contains(&dependency) {
+        dependencies.push(dependency);
+    }
+}
+
+fn topological_active_mod_order(dependencies: &[Vec<usize>], base_order: &[usize]) -> Vec<usize> {
+    let components = strongly_connected_active_mods(dependencies, base_order);
+    let mut component_for = vec![0; dependencies.len()];
+    for (component_index, members) in components.iter().enumerate() {
+        for member in members {
+            component_for[*member] = component_index;
+        }
+    }
+
+    let mut component_dependencies = vec![Vec::new(); components.len()];
+    for (component_index, members) in components.iter().enumerate() {
+        for member in members {
+            for dependency in &dependencies[*member] {
+                let dependency_component = component_for[*dependency];
+                if dependency_component != component_index
+                    && !component_dependencies[component_index].contains(&dependency_component)
+                {
+                    component_dependencies[component_index].push(dependency_component);
+                }
+            }
+        }
+    }
+
+    let mut component_order = Vec::with_capacity(components.len());
+    for node in base_order {
+        let component = component_for[*node];
+        if !component_order.contains(&component) {
+            component_order.push(component);
+        }
+    }
+
+    let mut state = vec![0; components.len()];
+    let mut ordered = Vec::with_capacity(dependencies.len());
+    for component in component_order {
+        visit_active_mod_component(
+            component,
+            &components,
+            &component_dependencies,
+            &mut state,
+            &mut ordered,
+        );
+    }
+    ordered
+}
+
+fn visit_active_mod_component(
+    component: usize,
+    components: &[Vec<usize>],
+    dependencies: &[Vec<usize>],
+    state: &mut [u8],
+    ordered: &mut Vec<usize>,
+) {
+    if state[component] != 0 {
+        return;
+    }
+    state[component] = 1;
+    for dependency in &dependencies[component] {
+        visit_active_mod_component(*dependency, components, dependencies, state, ordered);
+    }
+    state[component] = 2;
+    ordered.extend_from_slice(&components[component]);
+}
+
+fn strongly_connected_active_mods(
+    dependencies: &[Vec<usize>],
+    node_order: &[usize],
+) -> Vec<Vec<usize>> {
+    let mut next_index = 0;
+    let mut indices = vec![None; dependencies.len()];
+    let mut low_links = vec![0; dependencies.len()];
+    let mut on_stack = vec![false; dependencies.len()];
+    let mut stack = Vec::with_capacity(dependencies.len());
+    let mut components = Vec::with_capacity(dependencies.len());
+
+    for node in node_order {
+        if indices[*node].is_none() {
+            connect_active_mod(
+                *node,
+                dependencies,
+                &mut next_index,
+                &mut indices,
+                &mut low_links,
+                &mut on_stack,
+                &mut stack,
+                &mut components,
+            );
+        }
+    }
+    components
+}
+
+fn connect_active_mod(
+    node: usize,
+    dependencies: &[Vec<usize>],
+    next_index: &mut usize,
+    indices: &mut [Option<usize>],
+    low_links: &mut [usize],
+    on_stack: &mut [bool],
+    stack: &mut Vec<usize>,
+    components: &mut Vec<Vec<usize>>,
+) {
+    let index = *next_index;
+    *next_index += 1;
+    indices[node] = Some(index);
+    low_links[node] = index;
+    stack.push(node);
+    on_stack[node] = true;
+
+    for dependency in dependencies[node].iter().copied() {
+        if indices[dependency].is_none() {
+            connect_active_mod(
+                dependency,
+                dependencies,
+                next_index,
+                indices,
+                low_links,
+                on_stack,
+                stack,
+                components,
+            );
+            low_links[node] = low_links[node].min(low_links[dependency]);
+        } else if on_stack[dependency] {
+            low_links[node] = low_links[node].min(indices[dependency].unwrap_or_default());
+        }
+    }
+
+    if low_links[node] == index {
+        let mut component = Vec::new();
+        loop {
+            let member = stack.pop().expect("active mod stack cannot be empty");
+            on_stack[member] = false;
+            component.push(member);
+            if member == node {
+                break;
+            }
+        }
+        component.sort_unstable();
+        components.push(component);
+    }
 }
 
 fn read_active_mod_sort_infos(
@@ -2516,11 +2690,6 @@ fn read_active_mod_sort_infos(
         if !mod_dir.starts_with(&root) {
             continue;
         }
-        let folder_name = mod_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-
         let mut version_dirs = Vec::new();
         if let Ok(entries) = fs::read_dir(&mod_dir) {
             for entry in entries.flatten() {
@@ -2528,7 +2697,7 @@ fn read_active_mod_sort_infos(
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if is_version_folder(&name) {
+                if is_mlos_version_folder(&name) {
                     version_dirs.push((name, entry.path()));
                 }
             }
@@ -2537,100 +2706,152 @@ fn read_active_mod_sort_infos(
             compare_version_paths(&left.0, &right.0).then_with(|| left.0.cmp(&right.0))
         });
 
-        let mut content_dirs = vec![mod_dir.clone(), mod_dir.join("common")];
-        if let Some((_, latest_version)) = version_dirs.last() {
-            content_dirs.push(latest_version.join("common"));
-            content_dirs.push(latest_version.clone());
-        }
+        let latest_version = version_dirs.iter().rev().find_map(|(_, version_dir)| {
+            read_mod_info_for_order(&mod_dir, &version_dir.join("mod.info"))
+                .map(|fields| (version_dir.clone(), fields))
+        });
+        let common_fields = read_mod_info_for_order(&mod_dir, &mod_dir.join("common/mod.info"));
+        let root_fields = read_mod_info_for_order(&mod_dir, &mod_dir.join("mod.info"));
+        let Some(primary_fields) = latest_version
+            .as_ref()
+            .map(|(_, fields)| fields)
+            .or(common_fields.as_ref())
+            .or(root_fields.as_ref())
+        else {
+            continue;
+        };
 
-        let mut candidates = vec![
-            mod_dir.join("common").join("mod.info"),
-            mod_dir.join("mod.info"),
+        let Some(mod_id) = primary_fields
+            .id
+            .as_deref()
+            .or_else(|| root_fields.as_ref().and_then(|fields| fields.id.as_deref()))
+        else {
+            continue;
+        };
+        let Some(index) = mod_id_reference_index(active_mod_ids, mod_id) else {
+            continue;
+        };
+        let id = active_mod_ids[index].clone();
+        let category = latest_version
+            .as_ref()
+            .and_then(|(_, fields)| fields.category.as_deref())
+            .or_else(|| {
+                common_fields
+                    .as_ref()
+                    .and_then(|fields| fields.category.as_deref())
+            })
+            .or_else(|| {
+                root_fields
+                    .as_ref()
+                    .and_then(|fields| fields.category.as_deref())
+            })
+            .and_then(canonical_mlos_category)
+            .unwrap_or_else(|| "undefined".into());
+        let mut content_dirs = vec![
+            latest_version
+                .as_ref()
+                .map(|(version_dir, _)| version_dir.clone())
+                .unwrap_or_else(|| mod_dir.clone()),
         ];
-        for (_, version_dir) in &version_dirs {
-            candidates.push(version_dir.join("common").join("mod.info"));
-            candidates.push(version_dir.join("mod.info"));
+        let common_dir = mod_dir.join("common");
+        if common_dir.is_dir() {
+            content_dirs.push(common_dir);
         }
 
-        for candidate in candidates {
-            let Ok(canonical_file) = fs::canonicalize(&candidate) else {
-                continue;
-            };
-            if !canonical_file.starts_with(&mod_dir) || !canonical_file.is_file() {
-                continue;
-            }
-            let Ok(relative) = canonical_file.strip_prefix(&mod_dir) else {
-                continue;
-            };
-            let components = relative
-                .components()
-                .filter_map(|component| match component {
-                    std::path::Component::Normal(value) => value.to_str(),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            if mod_info_location(&components).is_none() {
-                continue;
-            }
-            let Ok(contents) = fs::read_to_string(canonical_file) else {
-                continue;
-            };
-            let fields = parse_mod_info_fields(&contents);
-            let mod_id = fields.id.as_deref().unwrap_or(folder_name);
-            let Some(index) = mod_id_reference_index(active_mod_ids, mod_id) else {
-                continue;
-            };
-            let id = active_mod_ids[index].clone();
-            let info = infos
-                .entry(id.to_ascii_lowercase())
-                .or_insert_with(|| ActiveModOrderInfo {
-                    id: id.clone(),
-                    name: id.clone(),
-                    category: "undefined".into(),
-                    content_dirs: content_dirs.clone(),
-                    ..ActiveModOrderInfo::default()
-                });
-
-            if let Some(name) = fields.name {
-                info.name = name;
-            }
-            if let Some(category) = fields
-                .category
-                .and_then(|value| canonical_mlos_category(&value))
-            {
-                info.category = category;
-            }
+        let mut info = ActiveModOrderInfo {
+            id: id.clone(),
+            name: primary_fields
+                .name
+                .clone()
+                .or_else(|| root_fields.as_ref().and_then(|fields| fields.name.clone()))
+                .unwrap_or_default(),
+            category,
+            content_dirs,
+            has_metadata: true,
+            ..ActiveModOrderInfo::default()
+        };
+        for fields in [
+            latest_version.as_ref().map(|(_, fields)| fields),
+            common_fields.as_ref(),
+            root_fields.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             extend_unique_mod_ids(&mut info.rules.require, &fields.require);
             extend_unique_mod_ids(&mut info.rules.after, &fields.load_mod_after);
             extend_unique_mod_ids(&mut info.rules.before, &fields.load_mod_before);
-            if let Some(value) = fields.load_first {
-                info.rules.load_first = Some(parse_mod_load_placement(&value));
-            }
-            if let Some(value) = fields.load_last {
-                info.rules.load_last = Some(parse_mod_load_placement(&value));
-            }
         }
+        info.rules.load_first = root_fields
+            .as_ref()
+            .and_then(|fields| fields.load_first.as_deref())
+            .or_else(|| {
+                latest_version
+                    .as_ref()
+                    .and_then(|(_, fields)| fields.load_first.as_deref())
+            })
+            .or_else(|| {
+                common_fields
+                    .as_ref()
+                    .and_then(|fields| fields.load_first.as_deref())
+            })
+            .map(parse_mod_load_placement);
+        info.rules.load_last = root_fields
+            .as_ref()
+            .and_then(|fields| fields.load_last.as_deref())
+            .or_else(|| {
+                latest_version
+                    .as_ref()
+                    .and_then(|(_, fields)| fields.load_last.as_deref())
+            })
+            .or_else(|| {
+                common_fields
+                    .as_ref()
+                    .and_then(|fields| fields.load_last.as_deref())
+            })
+            .map(parse_mod_load_placement);
+
+        infos.entry(normalize_mod_order_id(&id)).or_insert(info);
     }
     infos
 }
 
+fn read_mod_info_for_order(mod_dir: &Path, candidate: &Path) -> Option<ModInfoFields> {
+    let canonical_file = fs::canonicalize(candidate).ok()?;
+    if !canonical_file.starts_with(mod_dir) || !canonical_file.is_file() {
+        return None;
+    }
+    let relative = canonical_file.strip_prefix(mod_dir).ok()?;
+    let components = relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(value) => value.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    mod_info_location(&components)?;
+    let contents = fs::read_to_string(canonical_file).ok()?;
+    Some(parse_mod_info_fields(&contents))
+}
+
 fn mod_id_reference_index(mod_ids: &[String], reference: &str) -> Option<usize> {
+    let reference = normalize_mod_order_id(reference);
     if let Some(index) = mod_ids
         .iter()
-        .position(|mod_id| mod_id.eq_ignore_ascii_case(reference))
+        .position(|mod_id| normalize_mod_order_id(mod_id) == reference)
     {
         return Some(index);
     }
-    let reference_tail = reference.rsplit('/').next().unwrap_or(reference);
+    let reference_tail = reference.rsplit('/').next().unwrap_or(&reference);
     let matches = mod_ids
         .iter()
         .enumerate()
         .filter(|(_, mod_id)| {
-            mod_id
+            normalize_mod_order_id(mod_id)
                 .rsplit('/')
                 .next()
-                .unwrap_or(mod_id)
-                .eq_ignore_ascii_case(reference_tail)
+                .unwrap_or_default()
+                == reference_tail
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
@@ -2638,6 +2859,14 @@ fn mod_id_reference_index(mod_ids: &[String], reference: &str) -> Option<usize> 
         [index] => Some(*index),
         _ => None,
     }
+}
+
+fn normalize_mod_order_id(value: &str) -> String {
+    value
+        .trim()
+        .trim_start_matches(|character| character == '/' || character == '\\')
+        .replace('\\', "/")
+        .to_ascii_lowercase()
 }
 
 fn read_mod_sorting_rules(lua_dir: &Path) -> HashMap<String, ModLoadOrderRules> {
@@ -2649,12 +2878,16 @@ fn read_mod_sorting_rules(lua_dir: &Path) -> HashMap<String, ModLoadOrderRules> 
 
     for raw_line in contents.lines() {
         let line = raw_line.trim().trim_start_matches('\u{feff}');
-        if line.is_empty() || line.starts_with('#') || line.starts_with("--") {
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || line.starts_with("--")
+        {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
             let reference = line[1..line.len() - 1].trim();
-            current_mod = (!reference.is_empty()).then(|| reference.to_ascii_lowercase());
+            current_mod = (!reference.is_empty()).then(|| normalize_mod_order_id(reference));
             if let Some(reference) = &current_mod {
                 rules.entry(reference.clone()).or_default();
             }
@@ -2683,10 +2916,10 @@ fn read_mod_sorting_rules(lua_dir: &Path) -> HashMap<String, ModLoadOrderRules> 
 
 fn read_game_language(lua_dir: &Path) -> String {
     let Some(profile_dir) = lua_dir.parent() else {
-        return "EN".into();
+        return String::new();
     };
     let Ok(contents) = fs::read_to_string(profile_dir.join("options.ini")) else {
-        return "EN".into();
+        return String::new();
     };
     contents
         .lines()
@@ -2694,8 +2927,8 @@ fn read_game_language(lua_dir: &Path) -> String {
         .find(|(key, value)| {
             key.trim().eq_ignore_ascii_case("language") && !value.trim().is_empty()
         })
-        .map(|(_, value)| value.trim().to_string())
-        .unwrap_or_else(|| "EN".into())
+        .map(|(_, value)| value.trim().trim_matches(['"', '\'']).to_ascii_uppercase())
+        .unwrap_or_default()
 }
 
 fn infer_mlos_category(info: &ActiveModOrderInfo, game_language: &str) -> String {
@@ -2715,11 +2948,18 @@ fn infer_mlos_category(info: &ActiveModOrderInfo, game_language: &str) -> String
     ]
     .iter()
     .any(|relative| has(relative));
-    let has_ui = has("media/textures/ui") || has("media/ui");
+    let has_ui = has("media/textures/ui") && has("media/ui");
     let has_translation = info.content_dirs.iter().any(|root| {
-        root.join("media/lua/shared/Translate")
-            .join(game_language)
-            .is_dir()
+        let Ok(entries) = fs::read_dir(root.join("media/lua/shared/Translate")) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            entry.file_type().is_ok_and(|file_type| file_type.is_dir())
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(game_language)
+        })
     });
     let has_resource = has("media/resource");
     let has_map = info.content_dirs.iter().any(|root| {
@@ -2753,7 +2993,7 @@ fn infer_mlos_category(info: &ActiveModOrderInfo, game_language: &str) -> String
     apply_inferred_mlos_category(
         &mut category,
         "clothes",
-        has("media/models_X/Skinned") || has_textures,
+        has("media/models_X/Skinned") && has_textures,
     );
     apply_inferred_mlos_category(
         &mut category,
@@ -4551,6 +4791,13 @@ fn is_version_folder(value: &str) -> bool {
         && value
             .chars()
             .all(|character| character.is_ascii_digit() || character == '.')
+}
+
+fn is_mlos_version_folder(value: &str) -> bool {
+    !value.is_empty()
+        && value.split('.').all(|part| {
+            !part.is_empty() && part.chars().all(|character| character.is_ascii_digit())
+        })
 }
 
 fn is_safe_mod_folder_name(name: &str) -> bool {
