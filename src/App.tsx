@@ -64,6 +64,7 @@ type LauncherSettings = {
   customModsFolderUrl: boolean;
   autoActivatePackageMods: boolean;
   appendPackageMods: boolean;
+  autoSortModLoadOrder: boolean;
   closeLauncherOnGameStart: boolean;
   noSteamMode: boolean;
   launchViaSteam: boolean;
@@ -233,6 +234,7 @@ function App() {
           customModsFolderUrl: false,
           autoActivatePackageMods: true,
           appendPackageMods: false,
+          autoSortModLoadOrder: true,
           closeLauncherOnGameStart: false,
           noSteamMode: true,
           launchViaSteam: false,
@@ -598,6 +600,21 @@ function App() {
       });
       setLauncherSettings(settings);
       setMessage("Preferências de ativação dos mods salvas.");
+      setMessageType("success");
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function saveAutoSortModLoadOrder(enabled: boolean) {
+    setSettingsBusy(true);
+    try {
+      const settings = await invoke<LauncherSettings>("set_auto_sort_mod_load_order", { enabled });
+      setLauncherSettings(settings);
+      setMessage("Preferência de ordenação dos mods salva.");
       setMessageType("success");
     } catch (error) {
       setMessage(String(error));
@@ -1406,6 +1423,7 @@ function App() {
             onLanguageChange={saveLanguage}
             onFontSizeChange={saveFontSize}
             onSaveModActivationOptions={saveModActivationOptions}
+            onSaveAutoSortModLoadOrder={saveAutoSortModLoadOrder}
             onSaveCloseLauncherOnGameStart={saveCloseLauncherOnGameStart}
             installDir={displayedInstallDir}
             installationInstalled={status?.installed ?? false}
@@ -1802,6 +1820,7 @@ type SettingsPageProps = {
   onLanguageChange: (language: Language) => void;
   onFontSizeChange: (fontSize: FontSize) => Promise<void>;
   onSaveModActivationOptions: (autoActivatePackageMods: boolean, appendPackageMods: boolean) => Promise<void>;
+  onSaveAutoSortModLoadOrder: (enabled: boolean) => Promise<void>;
   onSaveCloseLauncherOnGameStart: (enabled: boolean) => Promise<void>;
   installDir: string | null;
   installationInstalled: boolean;
@@ -1830,6 +1849,7 @@ function SettingsPage({
   onLanguageChange,
   onFontSizeChange,
   onSaveModActivationOptions,
+  onSaveAutoSortModLoadOrder,
   onSaveCloseLauncherOnGameStart,
   installDir,
   installationInstalled,
@@ -2124,6 +2144,27 @@ function SettingsPage({
           <span>
             <strong>{t("Acrescentar sem desativar os outros")}</strong>
             <small>{t("Manter mods já ativos e acrescentar os mods do pacote.")}</small>
+          </span>
+        </label>
+      </div>
+
+      <div className="settings-source">
+        <div className="settings-source-heading">
+          <div>
+            <h2>{t("Ordem de carregamento dos mods")}</h2>
+            <p>{t("Use as regras de ordenação do Mod Load Order Sorter para a lista ativa do cliente.")}</p>
+          </div>
+        </div>
+        <label className="settings-checkbox-row">
+          <input
+            type="checkbox"
+            checked={settings?.autoSortModLoadOrder ?? true}
+            onChange={(event) => void onSaveAutoSortModLoadOrder(event.target.checked)}
+            disabled={controlsDisabled}
+          />
+          <span>
+            <strong>{t("Ordenar mods automaticamente")}</strong>
+            <small>{t("A ordem é aplicada ao ativar mods e antes de iniciar o jogo. Desative para manter a ordem manual.")}</small>
           </span>
         </label>
       </div>

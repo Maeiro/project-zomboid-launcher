@@ -77,6 +77,8 @@ struct Settings {
     #[serde(default)]
     append_package_mods: Option<bool>,
     #[serde(default)]
+    auto_sort_mod_load_order: Option<bool>,
+    #[serde(default)]
     close_launcher_on_game_start: Option<bool>,
     #[serde(default)]
     no_steam_mode: Option<bool>,
@@ -129,6 +131,7 @@ struct LauncherSettingsSnapshot {
     custom_mods_folder_url: bool,
     auto_activate_package_mods: bool,
     append_package_mods: bool,
+    auto_sort_mod_load_order: bool,
     close_launcher_on_game_start: bool,
     no_steam_mode: bool,
     launch_via_steam: bool,
@@ -329,6 +332,9 @@ struct ModInfoFields {
     version: Option<String>,
     poster: Option<String>,
     icon: Option<String>,
+    category: Option<String>,
+    load_first: Option<String>,
+    load_last: Option<String>,
     require: Vec<String>,
     load_mod_after: Vec<String>,
     load_mod_before: Vec<String>,
@@ -339,6 +345,26 @@ struct ModLoadOrderRules {
     require: Vec<String>,
     after: Vec<String>,
     before: Vec<String>,
+    load_first: Option<ModLoadPlacement>,
+    load_last: Option<ModLoadPlacement>,
+    category: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ModLoadPlacement {
+    On,
+    Category,
+    #[default]
+    Off,
+}
+
+#[derive(Default)]
+struct ActiveModOrderInfo {
+    id: String,
+    name: String,
+    category: String,
+    rules: ModLoadOrderRules,
+    content_dirs: Vec<PathBuf>,
 }
 
 struct ModPackage {
@@ -517,6 +543,7 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
         custom_mods_folder_url: settings.mods_folder_url.is_some(),
         auto_activate_package_mods: settings.auto_activate_package_mods.unwrap_or(true),
         append_package_mods: settings.append_package_mods.unwrap_or(false),
+        auto_sort_mod_load_order: settings.auto_sort_mod_load_order.unwrap_or(true),
         close_launcher_on_game_start: settings.close_launcher_on_game_start.unwrap_or(false),
         no_steam_mode: settings.no_steam_mode.unwrap_or(true),
         launch_via_steam: settings.launch_via_steam.unwrap_or(false),
@@ -557,6 +584,17 @@ fn set_mod_activation_options(
     let mut settings = read_settings(&app)?;
     settings.auto_activate_package_mods = Some(auto_activate_package_mods);
     settings.append_package_mods = Some(append_package_mods);
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
+}
+
+#[tauri::command]
+fn set_auto_sort_mod_load_order(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<LauncherSettingsSnapshot, String> {
+    let mut settings = read_settings(&app)?;
+    settings.auto_sort_mod_load_order = Some(enabled);
     write_settings(&app, &settings)?;
     get_launcher_settings(app)
 }
@@ -911,7 +949,11 @@ fn launch_game_inner(app: AppHandle, restart_steam: bool) -> Result<(), String> 
         if !running_game_processes(&install_dir)?.is_empty() {
             return Err("O Project Zomboid já está em execução.".into());
         }
-        normalize_active_mod_order(&user_mods_dir(&app)?)?;
+        normalize_active_mod_order(
+            &user_mods_dir(&app)?,
+            settings.auto_sort_mod_load_order.unwrap_or(true),
+            &user_lua_dir(&app)?,
+        )?;
         #[cfg(windows)]
         {
             let integrations = detect_launch_integrations(&install_dir);
@@ -933,7 +975,11 @@ fn launch_game_inner(app: AppHandle, restart_steam: bool) -> Result<(), String> 
     if !running_game_processes(&install_dir)?.is_empty() {
         return Err("O Project Zomboid já está em execução.".into());
     }
-    normalize_active_mod_order(&user_mods_dir(&app)?)?;
+    normalize_active_mod_order(
+        &user_mods_dir(&app)?,
+        settings.auto_sort_mod_load_order.unwrap_or(true),
+        &user_lua_dir(&app)?,
+    )?;
 
     let launch_script = selected_launch_script(&app)?;
     let (launch_file, working_dir) = if launch_script.is_file() {
@@ -2066,8 +2112,10 @@ fn write_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
 
 fn update_active_mods(
     mods_dir: &Path,
+    lua_dir: &Path,
     package_mods: &[ModInstallSummary],
     append: bool,
+    sort_mods: bool,
 ) -> Result<usize, String> {
     let package_ids = package_mods
         .iter()
@@ -2093,7 +2141,11 @@ fn update_active_mods(
             mod_ids.push(id);
         }
     }
-    let mod_ids = order_active_mod_ids(mods_dir, &mod_ids);
+    let mod_ids = if sort_mods {
+        order_active_mod_ids(mods_dir, lua_dir, &mod_ids)
+    } else {
+        mod_ids
+    };
     update_active_mod_ids(mods_dir, &mod_ids, false)
 }
 
@@ -2146,12 +2198,16 @@ fn read_active_mod_ids(mods_dir: &Path) -> Result<Vec<String>, String> {
     active_mod_ids_from_contents(&contents)
 }
 
-fn normalize_active_mod_order(mods_dir: &Path) -> Result<(), String> {
-    if !mods_dir.join("default.txt").is_file() {
+fn normalize_active_mod_order(
+    mods_dir: &Path,
+    sort_mods: bool,
+    lua_dir: &Path,
+) -> Result<(), String> {
+    if !sort_mods || !mods_dir.join("default.txt").is_file() {
         return Ok(());
     }
     let current = read_active_mod_ids(mods_dir)?;
-    let ordered = order_active_mod_ids(mods_dir, &current);
+    let ordered = order_active_mod_ids(mods_dir, lua_dir, &current);
     if current != ordered {
         update_active_mod_ids(mods_dir, &ordered, false)?;
     }
@@ -2161,6 +2217,7 @@ fn normalize_active_mod_order(mods_dir: &Path) -> Result<(), String> {
 fn activate_package_mods(
     settings: &Settings,
     mods_dir: &Path,
+    lua_dir: &Path,
     package_mods: &[ModInstallSummary],
 ) -> (bool, usize, Option<String>) {
     if !settings.auto_activate_package_mods.unwrap_or(true) {
@@ -2171,8 +2228,10 @@ fn activate_package_mods(
     }
     match update_active_mods(
         mods_dir,
+        lua_dir,
         package_mods,
         settings.append_package_mods.unwrap_or(false),
+        settings.auto_sort_mod_load_order.unwrap_or(true),
     ) {
         Ok(count) => (true, count, None),
         Err(error) => (false, 0, Some(error)),
@@ -2279,124 +2338,179 @@ fn render_active_mod_ids(
     Ok((updated, active_ids.len()))
 }
 
-fn order_active_mod_ids(mods_dir: &Path, mod_ids: &[String]) -> Vec<String> {
+const MLOS_CATEGORY_ORDER: &[&str] = &[
+    "coreRequirement",
+    "tweaks",
+    "resource",
+    "map",
+    "vehicle",
+    "code",
+    "clothes",
+    "ui",
+    "other",
+    "translation",
+    "undefined",
+];
+
+fn order_active_mod_ids(mods_dir: &Path, lua_dir: &Path, mod_ids: &[String]) -> Vec<String> {
     if mod_ids.len() < 2 {
         return mod_ids.to_vec();
     }
 
-    let rules = read_active_mod_order_rules(mods_dir, mod_ids);
-    let mut outgoing = vec![HashSet::<usize>::new(); mod_ids.len()];
-    let mut incoming_count = vec![0usize; mod_ids.len()];
+    let mut info_by_id = read_active_mod_sort_infos(mods_dir, mod_ids);
+    let mut infos = mod_ids
+        .iter()
+        .map(|id| {
+            info_by_id
+                .remove(&id.to_ascii_lowercase())
+                .unwrap_or_else(|| ActiveModOrderInfo {
+                    id: id.clone(),
+                    name: id.clone(),
+                    category: "undefined".into(),
+                    ..ActiveModOrderInfo::default()
+                })
+        })
+        .collect::<Vec<_>>();
 
-    for (index, mod_id) in mod_ids.iter().enumerate() {
-        let Some(rule) = rules.get(&mod_id.to_ascii_lowercase()) else {
+    for (reference, rule) in read_mod_sorting_rules(lua_dir) {
+        let Some(index) = mod_id_reference_index(mod_ids, &reference) else {
             continue;
         };
-        for requirement in &rule.require {
-            if let Some(required_index) = mod_id_reference_index(mod_ids, requirement) {
-                add_load_order_edge(required_index, index, &mut outgoing, &mut incoming_count);
-            }
+        let info = &mut infos[index];
+        let mut after = rule.after;
+        extend_unique_mod_ids(&mut after, &info.rules.after);
+        info.rules.after = after;
+        let mut before = rule.before;
+        extend_unique_mod_ids(&mut before, &info.rules.before);
+        info.rules.before = before;
+        if rule.load_first.is_some() {
+            info.rules.load_first = rule.load_first;
         }
-        for after in &rule.after {
-            if let Some(after_index) = mod_id_reference_index(mod_ids, after) {
-                add_load_order_edge(after_index, index, &mut outgoing, &mut incoming_count);
-            }
+        if rule.load_last.is_some() {
+            info.rules.load_last = rule.load_last;
         }
-        for before in &rule.before {
-            if let Some(before_index) = mod_id_reference_index(mod_ids, before) {
-                add_load_order_edge(index, before_index, &mut outgoing, &mut incoming_count);
-            }
-        }
-    }
-
-    let mut available = BTreeSet::new();
-    for (index, incoming) in incoming_count.iter().enumerate() {
-        if *incoming == 0 {
-            available.insert(index);
+        if rule.category.is_some() {
+            info.rules.category = rule.category;
         }
     }
 
-    let mut ordered_indices = Vec::with_capacity(mod_ids.len());
-    let mut included = vec![false; mod_ids.len()];
-    while let Some(index) = available.pop_first() {
-        included[index] = true;
-        ordered_indices.push(index);
-        for dependent in &outgoing[index] {
-            incoming_count[*dependent] -= 1;
-            if incoming_count[*dependent] == 0 {
-                available.insert(*dependent);
-            }
+    let game_language = read_game_language(lua_dir);
+    for info in &mut infos {
+        if mlos_category_rank(&info.category) == MLOS_CATEGORY_ORDER.len() - 1 {
+            info.category = infer_mlos_category(info, &game_language);
+        }
+        if let Some(category) = &info.rules.category {
+            info.category = category.clone();
         }
     }
 
-    for (index, was_included) in included.into_iter().enumerate() {
-        if !was_included {
-            ordered_indices.push(index);
+    for source_index in 0..infos.len() {
+        let source_id = infos[source_index].id.clone();
+        let before = infos[source_index].rules.before.clone();
+        for reference in before {
+            let Some(target_index) = mod_id_reference_index(mod_ids, &reference) else {
+                continue;
+            };
+            extend_unique_mod_ids(
+                &mut infos[target_index].rules.after,
+                std::slice::from_ref(&source_id),
+            );
         }
     }
+
+    let mut initial_order = (0..infos.len()).collect::<Vec<_>>();
+    initial_order.sort_by_key(|index| {
+        let info = &infos[*index];
+        let load_first = info.rules.load_first.unwrap_or_default();
+        let load_last = info.rules.load_last.unwrap_or_default();
+        let preorder = match info.id.as_str() {
+            "ModManager" => 1,
+            "ModManagerServer" => 2,
+            "modoptions" => 3,
+            _ => 10_000,
+        };
+        (
+            preorder,
+            u8::from(load_first != ModLoadPlacement::On),
+            u8::from(load_last == ModLoadPlacement::On),
+            mlos_category_rank(&info.category),
+            load_placement_rank(load_first),
+            2 - load_placement_rank(load_last),
+            info.id.to_ascii_lowercase(),
+        )
+    });
+
+    let mut ordered_indices = Vec::with_capacity(infos.len());
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    for index in initial_order {
+        visit_active_mod(
+            index,
+            &infos,
+            mod_ids,
+            &mut visiting,
+            &mut visited,
+            &mut ordered_indices,
+        );
+    }
+
     ordered_indices
         .into_iter()
         .map(|index| mod_ids[index].clone())
         .collect()
 }
 
-fn add_load_order_edge(
-    dependency: usize,
-    dependent: usize,
-    outgoing: &mut [HashSet<usize>],
-    incoming_count: &mut [usize],
+fn visit_active_mod(
+    index: usize,
+    infos: &[ActiveModOrderInfo],
+    mod_ids: &[String],
+    visiting: &mut HashSet<usize>,
+    visited: &mut HashSet<usize>,
+    ordered: &mut Vec<usize>,
 ) {
-    if dependency != dependent && outgoing[dependency].insert(dependent) {
-        incoming_count[dependent] += 1;
+    if visited.contains(&index) || !visiting.insert(index) {
+        return;
     }
+
+    let mut dependencies = infos[index].rules.require.clone();
+    extend_unique_mod_ids(&mut dependencies, &infos[index].rules.after);
+    for dependency in dependencies {
+        if let Some(dependency_index) = mod_id_reference_index(mod_ids, &dependency) {
+            visit_active_mod(dependency_index, infos, mod_ids, visiting, visited, ordered);
+        }
+    }
+
+    visiting.remove(&index);
+    visited.insert(index);
+    ordered.push(index);
 }
 
-fn mod_id_reference_index(mod_ids: &[String], reference: &str) -> Option<usize> {
-    if let Some(index) = mod_ids
-        .iter()
-        .position(|mod_id| mod_id.eq_ignore_ascii_case(reference))
-    {
-        return Some(index);
-    }
-    let reference_tail = reference.rsplit('/').next().unwrap_or(reference);
-    let matches = mod_ids
-        .iter()
-        .enumerate()
-        .filter(|(_, mod_id)| {
-            mod_id
-                .rsplit('/')
-                .next()
-                .unwrap_or(mod_id)
-                .eq_ignore_ascii_case(reference_tail)
-        })
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    match matches.as_slice() {
-        [index] => Some(*index),
-        _ => None,
-    }
-}
-
-fn read_active_mod_order_rules(
+fn read_active_mod_sort_infos(
     mods_dir: &Path,
     active_mod_ids: &[String],
-) -> HashMap<String, ModLoadOrderRules> {
+) -> HashMap<String, ActiveModOrderInfo> {
     let Ok(root) = fs::canonicalize(mods_dir) else {
         return HashMap::new();
     };
-    let Ok(mod_entries) = fs::read_dir(&root) else {
+    let Ok(entries) = fs::read_dir(&root) else {
         return HashMap::new();
     };
-    let mut rules = HashMap::<String, ModLoadOrderRules>::new();
+    let mut mod_dirs = entries
+        .flatten()
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            file_type.is_dir().then_some(entry.path())
+        })
+        .collect::<Vec<_>>();
+    mod_dirs.sort_by_key(|path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default()
+    });
 
-    for mod_entry in mod_entries.flatten() {
-        if !mod_entry
-            .file_type()
-            .is_ok_and(|file_type| file_type.is_dir())
-        {
-            continue;
-        }
-        let Ok(mod_dir) = fs::canonicalize(mod_entry.path()) else {
+    let mut infos = HashMap::<String, ActiveModOrderInfo>::new();
+    for path in mod_dirs {
+        let Ok(mod_dir) = fs::canonicalize(&path) else {
             continue;
         };
         if !mod_dir.starts_with(&root) {
@@ -2406,21 +2520,36 @@ fn read_active_mod_order_rules(
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        let mut candidates = vec![mod_dir.join("common/mod.info"), mod_dir.join("mod.info")];
-        if let Ok(version_entries) = fs::read_dir(&mod_dir) {
-            for version_entry in version_entries.flatten() {
-                if !version_entry
-                    .file_type()
-                    .is_ok_and(|file_type| file_type.is_dir())
-                {
+
+        let mut version_dirs = Vec::new();
+        if let Ok(entries) = fs::read_dir(&mod_dir) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
                     continue;
                 }
-                let version = version_entry.file_name().to_string_lossy().into_owned();
-                if is_version_folder(&version) {
-                    candidates.push(version_entry.path().join("common/mod.info"));
-                    candidates.push(version_entry.path().join("mod.info"));
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_version_folder(&name) {
+                    version_dirs.push((name, entry.path()));
                 }
             }
+        }
+        version_dirs.sort_by(|left, right| {
+            compare_version_paths(&left.0, &right.0).then_with(|| left.0.cmp(&right.0))
+        });
+
+        let mut content_dirs = vec![mod_dir.clone(), mod_dir.join("common")];
+        if let Some((_, latest_version)) = version_dirs.last() {
+            content_dirs.push(latest_version.join("common"));
+            content_dirs.push(latest_version.clone());
+        }
+
+        let mut candidates = vec![
+            mod_dir.join("common").join("mod.info"),
+            mod_dir.join("mod.info"),
+        ];
+        for (_, version_dir) in &version_dirs {
+            candidates.push(version_dir.join("common").join("mod.info"));
+            candidates.push(version_dir.join("mod.info"));
         }
 
         for candidate in candidates {
@@ -2451,15 +2580,233 @@ fn read_active_mod_order_rules(
             let Some(index) = mod_id_reference_index(active_mod_ids, mod_id) else {
                 continue;
             };
-            let entry = rules
-                .entry(active_mod_ids[index].to_ascii_lowercase())
-                .or_default();
-            extend_unique_mod_ids(&mut entry.require, &fields.require);
-            extend_unique_mod_ids(&mut entry.after, &fields.load_mod_after);
-            extend_unique_mod_ids(&mut entry.before, &fields.load_mod_before);
+            let id = active_mod_ids[index].clone();
+            let info = infos
+                .entry(id.to_ascii_lowercase())
+                .or_insert_with(|| ActiveModOrderInfo {
+                    id: id.clone(),
+                    name: id.clone(),
+                    category: "undefined".into(),
+                    content_dirs: content_dirs.clone(),
+                    ..ActiveModOrderInfo::default()
+                });
+
+            if let Some(name) = fields.name {
+                info.name = name;
+            }
+            if let Some(category) = fields
+                .category
+                .and_then(|value| canonical_mlos_category(&value))
+            {
+                info.category = category;
+            }
+            extend_unique_mod_ids(&mut info.rules.require, &fields.require);
+            extend_unique_mod_ids(&mut info.rules.after, &fields.load_mod_after);
+            extend_unique_mod_ids(&mut info.rules.before, &fields.load_mod_before);
+            if let Some(value) = fields.load_first {
+                info.rules.load_first = Some(parse_mod_load_placement(&value));
+            }
+            if let Some(value) = fields.load_last {
+                info.rules.load_last = Some(parse_mod_load_placement(&value));
+            }
+        }
+    }
+    infos
+}
+
+fn mod_id_reference_index(mod_ids: &[String], reference: &str) -> Option<usize> {
+    if let Some(index) = mod_ids
+        .iter()
+        .position(|mod_id| mod_id.eq_ignore_ascii_case(reference))
+    {
+        return Some(index);
+    }
+    let reference_tail = reference.rsplit('/').next().unwrap_or(reference);
+    let matches = mod_ids
+        .iter()
+        .enumerate()
+        .filter(|(_, mod_id)| {
+            mod_id
+                .rsplit('/')
+                .next()
+                .unwrap_or(mod_id)
+                .eq_ignore_ascii_case(reference_tail)
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [index] => Some(*index),
+        _ => None,
+    }
+}
+
+fn read_mod_sorting_rules(lua_dir: &Path) -> HashMap<String, ModLoadOrderRules> {
+    let Ok(contents) = fs::read_to_string(lua_dir.join("sorting_rules.txt")) else {
+        return HashMap::new();
+    };
+    let mut rules = HashMap::<String, ModLoadOrderRules>::new();
+    let mut current_mod: Option<String> = None;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') || line.starts_with("--") {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let reference = line[1..line.len() - 1].trim();
+            current_mod = (!reference.is_empty()).then(|| reference.to_ascii_lowercase());
+            if let Some(reference) = &current_mod {
+                rules.entry(reference.clone()).or_default();
+            }
+            continue;
+        }
+        let (Some(reference), Some((key, value))) = (current_mod.as_ref(), line.split_once('='))
+        else {
+            continue;
+        };
+        let rule = rules.entry(reference.clone()).or_default();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "loadafter" | "loadmodafter" => {
+                extend_unique_mod_ids(&mut rule.after, &parse_mod_id_list(value));
+            }
+            "loadbefore" | "loadmodbefore" => {
+                extend_unique_mod_ids(&mut rule.before, &parse_mod_id_list(value));
+            }
+            "loadfirst" => rule.load_first = Some(parse_mod_load_placement(value)),
+            "loadlast" => rule.load_last = Some(parse_mod_load_placement(value)),
+            "category" => rule.category = canonical_mlos_category(value.trim()),
+            _ => {}
         }
     }
     rules
+}
+
+fn read_game_language(lua_dir: &Path) -> String {
+    let Some(profile_dir) = lua_dir.parent() else {
+        return "EN".into();
+    };
+    let Ok(contents) = fs::read_to_string(profile_dir.join("options.ini")) else {
+        return "EN".into();
+    };
+    contents
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("language") && !value.trim().is_empty()
+        })
+        .map(|(_, value)| value.trim().to_string())
+        .unwrap_or_else(|| "EN".into())
+}
+
+fn infer_mlos_category(info: &ActiveModOrderInfo, game_language: &str) -> String {
+    let has = |relative: &str| {
+        info.content_dirs
+            .iter()
+            .any(|root| root.join(relative).is_dir())
+    };
+    let has_models = has("media/models_X") || has("media/models");
+    let has_textures = has("media/textures") || has("media/texturepacks");
+    let has_vehicle_models = has("media/models_X/vehicles") || has("media/models/vehicles");
+    let has_code = [
+        "media/lua/client",
+        "media/lua/server",
+        "media/scripts",
+        "media/shared",
+    ]
+    .iter()
+    .any(|relative| has(relative));
+    let has_ui = has("media/textures/ui") || has("media/ui");
+    let has_translation = info.content_dirs.iter().any(|root| {
+        root.join("media/lua/shared/Translate")
+            .join(game_language)
+            .is_dir()
+    });
+    let has_resource = has("media/resource");
+    let has_map = info.content_dirs.iter().any(|root| {
+        let Ok(entries) = fs::read_dir(root.join("media/maps")) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .any(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_dir()))
+    });
+    let name = info.name.to_ascii_lowercase();
+    let is_tweak = [
+        "framework",
+        " api",
+        "_api",
+        "tweak",
+        "interface",
+        "utilit",
+        "bugfix",
+    ]
+    .iter()
+    .any(|part| name.contains(part));
+
+    let mut category = "undefined".to_string();
+    apply_inferred_mlos_category(
+        &mut category,
+        "translation",
+        has_translation && !(has_code || has_models || has_textures),
+    );
+    apply_inferred_mlos_category(&mut category, "ui", has_ui);
+    apply_inferred_mlos_category(
+        &mut category,
+        "clothes",
+        has("media/models_X/Skinned") || has_textures,
+    );
+    apply_inferred_mlos_category(
+        &mut category,
+        "code",
+        has_code && !(has_models || has_textures || has_ui || has_resource),
+    );
+    apply_inferred_mlos_category(&mut category, "tweaks", is_tweak);
+    apply_inferred_mlos_category(&mut category, "vehicle", has_vehicle_models && has_textures);
+    apply_inferred_mlos_category(&mut category, "map", has_map);
+    apply_inferred_mlos_category(
+        &mut category,
+        "resource",
+        (has_textures || has_resource) && !(has_code || has_models || has_map || has_ui),
+    );
+    let is_undefined = category == "undefined";
+    apply_inferred_mlos_category(&mut category, "other", is_undefined);
+    category
+}
+
+fn apply_inferred_mlos_category(category: &mut String, candidate: &str, enabled: bool) {
+    if enabled && mlos_category_rank(category) > mlos_category_rank(candidate) {
+        *category = candidate.to_string();
+    }
+}
+
+fn canonical_mlos_category(value: &str) -> Option<String> {
+    MLOS_CATEGORY_ORDER
+        .iter()
+        .find(|category| category.eq_ignore_ascii_case(value.trim()))
+        .map(|category| (*category).to_string())
+}
+
+fn mlos_category_rank(category: &str) -> usize {
+    MLOS_CATEGORY_ORDER
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case(category))
+        .unwrap_or(MLOS_CATEGORY_ORDER.len() - 1)
+}
+
+fn parse_mod_load_placement(value: &str) -> ModLoadPlacement {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" => ModLoadPlacement::On,
+        "category" => ModLoadPlacement::Category,
+        _ => ModLoadPlacement::Off,
+    }
+}
+
+fn load_placement_rank(placement: ModLoadPlacement) -> u8 {
+    match placement {
+        ModLoadPlacement::On => 0,
+        ModLoadPlacement::Category => 1,
+        ModLoadPlacement::Off => 2,
+    }
 }
 
 fn extend_unique_mod_ids(target: &mut Vec<String>, values: &[String]) {
@@ -2631,14 +2978,15 @@ fn installed_mods_snapshot(app: &AppHandle) -> Result<InstalledModsSnapshot, Str
 }
 
 fn saved_mod_presets_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(user_lua_dir(app)?.join("pz_modlist_settings.cfg"))
+}
+
+fn user_lua_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let home = app
         .path()
         .home_dir()
         .map_err(|_| "Não foi possível encontrar o perfil do usuário.".to_string())?;
-    Ok(home
-        .join("Zomboid")
-        .join("Lua")
-        .join("pz_modlist_settings.cfg"))
+    Ok(home.join("Zomboid").join("Lua"))
 }
 
 fn read_saved_mod_presets(app: &AppHandle) -> Result<Vec<SavedModPreset>, String> {
@@ -2686,7 +3034,12 @@ fn activate_saved_mod_preset(app: &AppHandle, preset_name: &str) -> Result<usize
 
     let mods_dir = user_mods_dir(app)?;
     ensure_directory(&mods_dir, "Não foi possível acessar a pasta de mods.")?;
-    update_active_mod_ids(&mods_dir, &preset.mod_ids, false)
+    let mod_ids = if read_settings(app)?.auto_sort_mod_load_order.unwrap_or(true) {
+        order_active_mod_ids(&mods_dir, &user_lua_dir(app)?, &preset.mod_ids)
+    } else {
+        preset.mod_ids
+    };
+    update_active_mod_ids(&mods_dir, &mod_ids, false)
 }
 
 fn scan_installed_mods(mods_dir: &Path) -> Result<Vec<(ModInstallSummary, bool)>, String> {
@@ -3702,8 +4055,9 @@ async fn install_mods_inner(
             archive_hashes,
         )
         .is_ok();
+        let lua_dir = user_lua_dir(&app)?;
         let (active_mods_updated, active_mod_count, active_mods_error) =
-            activate_package_mods(&settings, &mods_dir, &mods);
+            activate_package_mods(&settings, &mods_dir, &lua_dir, &mods);
         emit_progress(&app, "complete", mods.len() as u64, mods.len() as u64);
         Ok((
             InstallModsResult {
@@ -4249,9 +4603,14 @@ fn parse_mod_info_fields(contents: &str) -> ModInfoFields {
             "modversion" => fields.version = Some(value.to_string()),
             "poster" => fields.poster = Some(value.to_string()),
             "icon" => fields.icon = Some(value.to_string()),
+            "category" => fields.category = Some(value.to_string()),
             "require" => fields.require.extend(parse_mod_id_list(value)),
-            "loadmodafter" => fields.load_mod_after.extend(parse_mod_id_list(value)),
-            "loadmodbefore" => fields.load_mod_before.extend(parse_mod_id_list(value)),
+            "loadafter" | "loadmodafter" => fields.load_mod_after.extend(parse_mod_id_list(value)),
+            "loadbefore" | "loadmodbefore" => {
+                fields.load_mod_before.extend(parse_mod_id_list(value))
+            }
+            "loadfirst" => fields.load_first = Some(value.to_string()),
+            "loadlast" => fields.load_last = Some(value.to_string()),
             _ => {}
         }
     }
@@ -5010,6 +5369,7 @@ pub fn run() {
             get_launcher_settings,
             set_launcher_language,
             set_mod_activation_options,
+            set_auto_sort_mod_load_order,
             set_close_launcher_on_game_start,
             set_no_steam_mode,
             set_launch_via_steam,
