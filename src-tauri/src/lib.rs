@@ -1810,6 +1810,7 @@ fn user_mods_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn ensure_server_favorite(database_path: &Path) -> Result<(), String> {
+    let database_existed = database_path.exists();
     let mut connection = Connection::open(database_path).map_err(|_| {
         "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
     })?;
@@ -1818,7 +1819,35 @@ fn ensure_server_favorite(database_path: &Path) -> Result<(), String> {
         .map_err(|_| {
             "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
         })?;
-    connection
+    let schema_complete: bool = connection
+        .query_row(
+            "SELECT count(*) = 2 FROM sqlite_master
+             WHERE type = 'table' AND name IN ('server', 'account')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
+        })?;
+    if database_existed && !schema_complete {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let backup_path =
+            database_path.with_extension(format!("db.pz-launcher-schema-{timestamp}.bak"));
+        // SQLite also includes committed data still held in a WAL file in this backup.
+        connection
+            .execute("VACUUM INTO ?1", params![backup_path.to_string_lossy()])
+            .map_err(|_| {
+                "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
+            })?;
+    }
+
+    let transaction = connection.transaction().map_err(|_| {
+        "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
+    })?;
+    transaction
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS server (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1834,15 +1863,26 @@ fn ensure_server_favorite(database_path: &Path) -> Result<(), String> {
                 screenBackground BLOB,
                 lastOnline TEXT,
                 lastDataUpdate TEXT
+            );
+            CREATE TABLE IF NOT EXISTS account (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                serverId INTEGER NOT NULL,
+                playerFirstAndLastName TEXT,
+                username TEXT NOT NULL,
+                password TEXT,
+                isSavePassword INTEGER DEFAULT 0,
+                isUseSteamRelay INTEGER DEFAULT 0,
+                authType INTEGER DEFAULT 1,
+                icon BLOB,
+                timePlayed INTEGER DEFAULT 0,
+                lastLogon TEXT,
+                FOREIGN KEY (serverId) REFERENCES server (id)
             );",
         )
         .map_err(|_| {
             "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
         })?;
 
-    let transaction = connection.transaction().map_err(|_| {
-        "Não foi possível atualizar o servidor favorito do Project Zomboid.".to_string()
-    })?;
     transaction
         .execute(
             "INSERT INTO server (name, ip, port, serverPassword)
@@ -5649,6 +5689,177 @@ pub fn run() {
 mod tests {
     use super::*;
     use zip::{AesMode, write::SimpleFileOptions};
+
+    #[test]
+    fn server_favorites_initialize_both_databases_without_duplicates() {
+        let directory = temp_test_dir("server-favorites-new");
+        ensure_community_server(&directory).unwrap();
+        ensure_community_server(&directory).unwrap();
+        let database_dir = directory.join("Zomboid/db");
+        for name in ["ServerList.db", "ServerListSteam.db"] {
+            let connection = Connection::open(database_dir.join(name)).unwrap();
+            let server: (String, String, u16, String) = connection
+                .query_row(
+                    "SELECT name, ip, port, serverPassword FROM server",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                server,
+                (
+                    COMMUNITY_SERVER_NAME.into(),
+                    COMMUNITY_SERVER_HOST.into(),
+                    COMMUNITY_SERVER_PORT,
+                    COMMUNITY_SERVER_PASSWORD.into()
+                )
+            );
+            let counts: (i64, i64) = connection
+                .query_row(
+                    "SELECT (SELECT count(*) FROM server), (SELECT count(*) FROM account)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(counts, (1, 0));
+        }
+        assert_eq!(fs::read_dir(database_dir).unwrap().count(), 2);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn server_favorite_repairs_missing_accounts_with_consistent_wal_backup() {
+        let directory = temp_test_dir("server-favorites-repair");
+        let path = directory.join("ServerList.db");
+        ensure_server_favorite(&path).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             DROP TABLE account;
+             INSERT INTO server (id, name, ip, port, serverPassword, icon)
+             VALUES (42, 'Meu favorito', 'example.invalid', 12345, 'test-password', X'010203');
+             UPDATE server SET name = 'Nome personalizado', serverPassword = 'custom-password'
+             WHERE ip = 'maeiro.ddns.net';",
+            )
+            .unwrap();
+
+        ensure_server_favorite(&path).unwrap();
+        ensure_server_favorite(&path).unwrap();
+
+        let count: i64 = connection
+            .query_row("SELECT count(*) FROM account", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        let favorite: (String, String, Vec<u8>) = connection
+            .query_row(
+                "SELECT name, serverPassword, icon FROM server WHERE id = 42",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            favorite,
+            ("Meu favorito".into(), "test-password".into(), vec![1, 2, 3])
+        );
+        let community: (String, String) = connection
+            .query_row(
+                "SELECT name, serverPassword FROM server WHERE ip = 'maeiro.ddns.net'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            community,
+            ("Nome personalizado".into(), "custom-password".into())
+        );
+        let backups: Vec<_> = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "bak"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let backup = Connection::open(&backups[0]).unwrap();
+        let counts: (i64, i64) = backup
+            .query_row(
+                "SELECT (SELECT count(*) FROM server),
+             (SELECT count(*) FROM sqlite_master WHERE name = 'account')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (2, 0));
+        let backup_icon: Vec<u8> = backup
+            .query_row("SELECT icon FROM server WHERE id = 42", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(backup_icon, vec![1, 2, 3]);
+        drop(backup);
+        drop(connection);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn server_favorite_preserves_accounts_and_existing_schema() {
+        let directory = temp_test_dir("server-favorites-accounts");
+        let path = directory.join("ServerListSteam.db");
+        ensure_server_favorite(&path).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE account ADD COLUMN futureSetting TEXT;
+             INSERT INTO account (id, serverId, username, password, timePlayed, futureSetting)
+             VALUES (7, 1, 'test-user', 'test-password', 1234, 'preserve');",
+            )
+            .unwrap();
+        ensure_server_favorite(&path).unwrap();
+        let account: (String, String, i64, String) = connection
+            .query_row(
+                "SELECT username, password, timePlayed, futureSetting FROM account WHERE id = 7",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            account,
+            (
+                "test-user".into(),
+                "test-password".into(),
+                1234,
+                "preserve".into()
+            )
+        );
+        drop(connection);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn server_favorite_rolls_back_failed_repair_and_preserves_corrupt_files() {
+        let directory = temp_test_dir("server-favorites-invalid");
+        let path = directory.join("ServerList.db");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("CREATE TABLE server (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        assert!(ensure_server_favorite(&path).is_err());
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'account'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(connection);
+        let corrupt = directory.join("ServerListSteam.db");
+        fs::write(&corrupt, b"invalid database bytes").unwrap();
+        assert!(ensure_server_favorite(&corrupt).is_err());
+        assert_eq!(fs::read(&corrupt).unwrap(), b"invalid database bytes");
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[cfg(windows)]
     #[test]
