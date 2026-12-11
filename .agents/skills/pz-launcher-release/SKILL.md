@@ -13,6 +13,9 @@ Use this skill when preparing, publishing, or diagnosing a Project Zomboid Launc
 - `.github/workflows/release.yml` runs on pushed tags matching `v*`, checks that the tag exactly matches the Tauri version, builds on Windows, and calls `tauri-apps/tauri-action@v1` with `uploadUpdaterJson: true`.
 - The app fetches updates from `https://github.com/Maeiro/project-zomboid-launcher/releases/latest/download/latest.json`.
 - Tauri creates signed updater artifacts because `createUpdaterArtifacts` is enabled. The configured public key must continue to match the private signing key stored in the GitHub Actions secret `TAURI_SIGNING_PRIVATE_KEY`.
+- Pushes to `main` for build-related files run a release build without bundling to populate the shared Rust dependency cache; only `v*` tags publish. Keep the `windows-release` cache key and `src-tauri -> target` workspace consistent. Caches created only on one tag cannot be restored by another tag, so the cache must be populated on `main`.
+- The publishing action retries failed uploads three times and saves installer/signature workflow artifacts before publishing. If upload fails, check those artifacts before rebuilding. A generated installer or an empty release page does not mean publication succeeded.
+- Tagged releases remain drafts during uploads. The final publish step makes the release public and latest only after the installer, signature, and updater manifest uploads succeed.
 
 ## Publish
 
