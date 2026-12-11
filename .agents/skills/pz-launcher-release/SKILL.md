@@ -18,6 +18,7 @@ Read this file and the current release workflow before each release task. Keep t
 - Pushes to `main` for build-related files run a release build without bundling to populate the shared Rust dependency cache; only `v*` tags publish. Keep the `windows-release` cache key and `src-tauri -> target` workspace consistent. Caches created only on one tag cannot be restored by another tag, so the cache must be populated on `main`.
 - The publishing action retries failed uploads three times and saves installer/signature workflow artifacts before publishing. If upload fails, check those artifacts before rebuilding. A generated installer or an empty release page does not mean publication succeeded.
 - Tagged releases remain drafts during uploads. The final publish step makes the release public and latest only after the installer, signature, and updater manifest uploads succeed.
+- Before publishing, `set-public-updater-urls.ps1` replaces tauri-action's API asset URLs in `latest.json` with the matching `browser_download_url` values. Client downloads must use public release URLs, not the IP-rate-limited GitHub REST API. Do not put a GitHub token in the client to work around HTTP 403.
 
 ## Publish
 
@@ -36,6 +37,7 @@ Do not move an existing tag or replace published installer/signature assets to r
 - If retrying a historical run, inspect the workflow at its commit. Re-running uses that old workflow, not the updated workflow on `main`; cache/retry/draft changes on `main` will not fix that historical run. Without saved artifacts, rebuilding may be unavoidable.
 - An empty public release marked latest breaks `releases/latest/download/latest.json` with HTTP 404. Restore the latest pointer to a previously verified complete release while recovering, without deleting user-facing assets or moving tags. After recovery, explicitly promote the completed release and verify the exact updater endpoint again. Do not leave a temporary latest-pointer change without reporting it.
 - Make one recovery attempt, then inspect its result when monitoring is authorized. If it fails again, diagnose the new failure before another retry; do not loop indefinitely.
+- For a reported installer HTTP 403, inspect the manifest URL and response before attributing a cause. An API asset URL can fail due to per-IP anonymous limits even when it works on the developer's machine. Repair that metadata with `scripts/set-public-updater-urls.ps1 -Tag v<version> -Upload`, then run the verifier. This changes only the manifest, retaining its local backup and the existing installer/signature assets; no app rebuild is needed. A continuing 403 on the public URL requires the affected user's response details to distinguish network filtering from GitHub errors.
 
 ## Verify the updater release
 
@@ -53,10 +55,12 @@ It defaults to the configured version; `-Version 1.1.25` checks an explicitly se
 - Its assets include the Windows installer, its `.sig` updater signature, and `latest.json`.
 - `.../releases/latest/download/latest.json` returns HTTP 200 and parses as JSON. Do not reject it based on the response `Content-Type`: GitHub may serve the JSON asset as `application/octet-stream`. If PowerShell returns a byte array, decode it as UTF-8 before parsing.
 - The manifest `version` equals the tag version. It contains a Windows x64 platform entry (normally `windows-x86_64` and/or `windows-x86_64-nsis`) with a non-empty `url` and `signature`.
-- The manifest URL resolves to the installer asset from that same release. GitHub may use an API release-asset URL rather than a browser download URL; verify the referenced asset exists.
-- The manifest signature equals the published installer's `.sig` contents. For an API installer URL, request `Accept: application/octet-stream` when checking download availability.
+- The manifest URL equals the installer's `browser_download_url` from that same release, and works without authentication or custom API headers. Reject `api.github.com/.../releases/assets/...` URLs even if they currently return HTTP 200.
+- The manifest signature equals the published installer's `.sig` contents.
 - The configured public key is present in the app config and matches the key used by the workflow. Never print, commit, or upload the private key.
 
 Only report the updater as ready after these checks pass. If the endpoint is missing, invalid, stale, unsigned, or references a missing asset, inspect the Actions log and release assets, repair the cause, and repeat the checks. Do not report success based only on a successful build or a visible release page.
 
 If PowerShell reports a download error, inspect the response and redirects before concluding the asset is missing. Use `curl.exe --fail --location` against the same URL to distinguish an HTTP error from response-decoding behavior; do not substitute a direct version URL for verification of the configured latest endpoint.
+
+After replacing a published manifest, GitHub/CDN redirects can briefly serve the previous asset. Compare its `Age`, `ETag`, and `Last-Modified` headers with the current release asset. Confirm the new asset through the API, then recheck the exact public endpoint after propagation; do not repeatedly replace correct metadata or report public verification as successful while it still returns the old URLs.

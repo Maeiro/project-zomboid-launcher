@@ -82,6 +82,12 @@ jobs:
           uploadWorkflowArtifacts: true
           retryAttempts: 3
 
+      - name: Use public updater download URLs
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.agents/skills/pz-launcher-release/scripts/set-public-updater-urls.ps1 -Tag "$env:GITHUB_REF_NAME" -Upload
+
       - name: Publish completed release
         if: startsWith(github.ref, 'refs/tags/v')
         env:

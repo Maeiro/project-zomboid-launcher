@@ -41,6 +41,9 @@ try {
             ($_.url -eq $entry.url -or $_.browser_download_url -eq $entry.url)
         })
         if ($installer.Count -ne 1) { throw 'Manifest does not reference an installer from this release.' }
+        if ($entry.url -cne $installer[0].browser_download_url) {
+            throw 'Manifest uses the GitHub API instead of the public installer download URL.'
+        }
         $signature = @($release.assets | Where-Object { $_.name -eq ($installer[0].name + '.sig') })
         if ($signature.Count -ne 1 -or $signature[0].size -le 0) { throw 'Installer signature asset is missing.' }
         $status = & curl.exe --fail --location --silent --show-error --retry 2 `
@@ -49,7 +52,7 @@ try {
         $publishedSignature = (Get-Content -LiteralPath $signaturePath -Raw).Trim()
         if ($publishedSignature -cne $entry.signature.Trim()) { throw 'Manifest and installer signatures differ.' }
         $status = & curl.exe --fail --location --silent --show-error --retry 2 --head `
-            --header 'Accept: application/octet-stream' --output NUL --write-out '%{http_code}' $entry.url
+            --output NUL --write-out '%{http_code}' $entry.url
         if ($LASTEXITCODE -ne 0 -or $status -ne '200') { throw "Installer endpoint failed: HTTP $status." }
         Write-Output "PASS $($platform.Name): installer reachable and matching signature published."
     }
