@@ -7,6 +7,8 @@ description: Publish and verify Project Zomboid Launcher GitHub releases, includ
 
 Use this skill when preparing, publishing, or diagnosing a Project Zomboid Launcher release. A release is complete only when both the installer and the automatic updater can consume its signed artifacts.
 
+Read this file and the current release workflow before each release task. Keep these instructions aligned with verified workflow changes and failures encountered during publication.
+
 ## Release configuration
 
 - `src-tauri/tauri.conf.json` is the authoritative app version and updater configuration. `package.json` has a separate development package version; do not treat it as the release version.
@@ -23,19 +25,38 @@ Use this skill when preparing, publishing, or diagnosing a Project Zomboid Launc
 2. Set `src-tauri/tauri.conf.json` to the intended new version. Use a version newer than the latest release, and keep the release tag exactly `v<version>`.
 3. Check that the release workflow still validates the tag, builds the Windows NSIS bundle, signs updater artifacts, and uploads `latest.json`. Confirm the signing secret is configured without printing or exposing its value.
 4. Build or validate the intended source as appropriate, commit the release changes, and push the commit to `main` before its tag. Creating or pushing the tag publishes externally; do it only when the user explicitly requested publication.
-5. Push the matching tag to trigger GitHub Actions. Wait for the workflow to finish successfully; a pushed tag or a created release page alone does not prove publication succeeded.
+5. Push the matching tag to trigger GitHub Actions. Normally wait for the workflow and verify the updater below. If the user asks not to monitor, stop after the push succeeds: report the version, workflow URL, and that publication is pending. Do not describe it as published or updater-ready, and do not start background monitoring. Resume verification when requested or when investigating a reported error.
 
-Do not reuse or overwrite an existing tag or release to repair a failure unless the user explicitly requested that action. Prefer fixing the workflow or publishing a corrected, higher version.
+Do not move an existing tag or replace published installer/signature assets to repair a failure without explicit authorization. A new source/workflow revision requires a higher version. A transient upload failure can be retried on the same commit/tag without making a new release version; inspect existing assets first.
+
+## Recover a failed publication
+
+- Inspect the failed step and logs before retrying. On 2026-12-11 the v1.1.25 build and signature succeeded, but uploading the installer failed with `Error creating policy`. This message alone does not establish a permission or configuration problem. Do not rotate secrets or change permissions based only on it.
+- If build artifacts were saved, recover the exact installer and its matching signature instead of recompiling. Never mix signatures/installers from different builds. The current action retries uploads separately from compilation.
+- If retrying a historical run, inspect the workflow at its commit. Re-running uses that old workflow, not the updated workflow on `main`; cache/retry/draft changes on `main` will not fix that historical run. Without saved artifacts, rebuilding may be unavoidable.
+- An empty public release marked latest breaks `releases/latest/download/latest.json` with HTTP 404. Restore the latest pointer to a previously verified complete release while recovering, without deleting user-facing assets or moving tags. After recovery, explicitly promote the completed release and verify the exact updater endpoint again. Do not leave a temporary latest-pointer change without reporting it.
+- Make one recovery attempt, then inspect its result when monitoring is authorized. If it fails again, diagnose the new failure before another retry; do not loop indefinitely.
 
 ## Verify the updater release
 
 After Actions succeeds, verify the published release and the exact endpoint configured in `tauri.conf.json`:
+
+Run the read-only verifier from the repository root:
+
+```powershell
+& .agents/skills/pz-launcher-release/scripts/verify-release.ps1
+```
+
+It defaults to the configured version; `-Version 1.1.25` checks an explicitly selected version. It requires that version to be the public latest release. It never publishes or changes release metadata.
 
 - The release is public, published (not draft), and points to the intended tag and commit.
 - Its assets include the Windows installer, its `.sig` updater signature, and `latest.json`.
 - `.../releases/latest/download/latest.json` returns HTTP 200 and parses as JSON. Do not reject it based on the response `Content-Type`: GitHub may serve the JSON asset as `application/octet-stream`. If PowerShell returns a byte array, decode it as UTF-8 before parsing.
 - The manifest `version` equals the tag version. It contains a Windows x64 platform entry (normally `windows-x86_64` and/or `windows-x86_64-nsis`) with a non-empty `url` and `signature`.
 - The manifest URL resolves to the installer asset from that same release. GitHub may use an API release-asset URL rather than a browser download URL; verify the referenced asset exists.
+- The manifest signature equals the published installer's `.sig` contents. For an API installer URL, request `Accept: application/octet-stream` when checking download availability.
 - The configured public key is present in the app config and matches the key used by the workflow. Never print, commit, or upload the private key.
 
 Only report the updater as ready after these checks pass. If the endpoint is missing, invalid, stale, unsigned, or references a missing asset, inspect the Actions log and release assets, repair the cause, and repeat the checks. Do not report success based only on a successful build or a visible release page.
+
+If PowerShell reports a download error, inspect the response and redirects before concluding the asset is missing. Use `curl.exe --fail --location` against the same URL to distinguish an HTTP error from response-decoding behavior; do not substitute a direct version URL for verification of the configured latest endpoint.
