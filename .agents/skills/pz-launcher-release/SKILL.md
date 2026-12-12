@@ -19,6 +19,7 @@ Read this file and the current release workflow before each release task. Keep t
 - The publishing action retries failed uploads three times and saves installer/signature workflow artifacts before publishing. If upload fails, check those artifacts before rebuilding. A generated installer or an empty release page does not mean publication succeeded.
 - Tagged releases remain drafts during uploads. The final publish step makes the release public and latest only after the installer, signature, and updater manifest uploads succeed.
 - Before publishing, `set-public-updater-urls.ps1` replaces tauri-action's API asset URLs in `latest.json` with the matching `browser_download_url` values. Client downloads must use public release URLs, not the IP-rate-limited GitHub REST API. Do not put a GitHub token in the client to work around HTTP 403.
+- The launcher displays release bodies as in-app notes. Set `releaseBody` in the workflow to concise, user-facing highlights that describe the actual changes in the tagged commit; never use generic boilerplate. Update it for each release and verify the published body with `gh release view <tag> --json body`.
 
 ## Publish
 
