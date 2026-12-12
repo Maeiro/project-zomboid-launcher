@@ -2774,7 +2774,7 @@ function ModsLibrary({
     <section className="mods-library page-view" aria-label={t("Biblioteca de mods instalados")}>
       <div className="mods-heading">
         <div>
-          <h1>{t("Mods instalados")}</h1>
+          <h1>{t("Mods")}</h1>
           <span className="mods-count">
             {loadingCurrentSource
               ? t(modsSource === "workshop" ? "Lendo mods do Workshop…" : "Lendo a pasta de mods…")
@@ -2782,18 +2782,6 @@ function ModsLibrary({
                 ? t(mods.length === 1 ? "{count} mod do Workshop" : "{count} mods do Workshop", { count: mods.length })
                 : t(mods.length === 1 ? "{count} mod instalado" : "{count} mods instalados", { count: mods.length })}
           </span>
-        </div>
-        <div className="mods-heading-tools">
-          <div className="mod-search">
-            <SearchIcon />
-            <input aria-label={t("Buscar mods instalados")} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("Buscar por nome, ID ou pasta")} />
-            {query && <button type="button" onClick={() => setQuery("")} aria-label={t("Limpar busca")}><CloseIcon /></button>}
-          </div>
-          <select value={filter} onChange={(event) => setFilter(event.target.value as ModFilter)} aria-label={t("Filtrar mods instalados")} disabled={modsSource === "workshop"}>
-            <option value="all">{t("Todos os mods")}</option>
-            <option value="package" disabled={modsSource === "workshop" || !snapshot?.packageKnown}>{t("No último pacote")}</option>
-            <option value="outside" disabled={modsSource === "workshop" || !snapshot?.packageKnown}>{t("Fora do último pacote")}</option>
-          </select>
         </div>
         <button className="folder-button refresh-mods" type="button" onClick={() => {
           setWorkshopLoadError("");
@@ -2804,25 +2792,6 @@ function ModsLibrary({
         </button>
       </div>
 
-      <div className="mods-path-row">
-        <div className="folder-icon" aria-hidden="true"><FolderIcon /></div>
-        <div className="folder-copy">
-          <span>{t(modsSource === "workshop" ? "Destino dos mods locais" : "Pasta de mods")}</span>
-          <strong title={modsPath ?? undefined}>{modsPath ?? t("Carregando caminho…")}</strong>
-        </div>
-        <button
-          className="folder-button folder-open-button"
-          type="button"
-          onClick={onOpenModsFolder}
-          disabled={!modsPath || foldersDisabled}
-          aria-label={t("Abrir pasta de mods")}
-          title={t("Abrir pasta de mods")}
-        >
-          <OpenFolderIcon />
-          {t("Abrir pasta")}
-        </button>
-      </div>
-
       <div className="mods-workspace">
         <div className="mods-main-column">
           <div className="mods-source-switch" role="group" aria-label={t("Origem dos mods")}>
@@ -2830,7 +2799,7 @@ function ModsLibrary({
               setModsSource("local");
               setFilter("all");
             }} aria-pressed={modsSource === "local"} disabled={busy || appUpdating}>
-              {t("Local")}
+              {t("Locais")} <span>{localMods.length}</span>
             </button>
             <button type="button" className={modsSource === "workshop" ? "active" : ""} onClick={() => {
               setModsSource("workshop");
@@ -2838,6 +2807,18 @@ function ModsLibrary({
             }} aria-pressed={modsSource === "workshop"} disabled={busy || appUpdating}>
               {t("Steam Workshop")}
             </button>
+          </div>
+          <div className="mods-heading-tools">
+            <div className="mod-search">
+              <SearchIcon />
+              <input aria-label={t("Buscar mods instalados")} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("Buscar mods…")} />
+              {query && <button type="button" onClick={() => setQuery("")} aria-label={t("Limpar busca")}><CloseIcon /></button>}
+            </div>
+            <select value={filter} onChange={(event) => setFilter(event.target.value as ModFilter)} aria-label={t("Filtrar mods instalados")} disabled={modsSource === "workshop"}>
+              <option value="all">{t("Todos os mods")}</option>
+              <option value="package" disabled={modsSource === "workshop" || !snapshot?.packageKnown}>{t("No último pacote")}</option>
+              <option value="outside" disabled={modsSource === "workshop" || !snapshot?.packageKnown}>{t("Fora do último pacote")}</option>
+            </select>
           </div>
           <div className="installed-mod-list" aria-live="polite">
             {filteredMods.length > 0 && (
@@ -2852,9 +2833,9 @@ function ModsLibrary({
                     aria-label={t("Selecionar todos os mods visíveis")}
                     title={t("Selecionar todos os mods visíveis")}
                   />
-                  <span>{t("Selecionar todos os mods visíveis")}</span>
+                  <span>{t("Nome")}</span>
                 </label>
-                <span>{t(filteredMods.length === 1 ? "{count} resultado" : "{count} resultados", { count: filteredMods.length })}</span>
+                <span>{t("Estado")}</span>
               </div>
             )}
             {loadingCurrentSource ? (
@@ -2872,6 +2853,12 @@ function ModsLibrary({
               const selected = isWorkshopMod
                 ? selectedWorkshopKeys.includes(workshopKey(mod))
                 : selectedFolders.includes(mod.folderName);
+              const modDetails = [
+                mod.id,
+                mod.folderName !== mod.id ? mod.folderName : "",
+                mod.version ? `v${mod.version}` : "",
+                isWorkshopMod ? `#${mod.workshopItemId}` : "",
+              ].filter(Boolean).join(" · ");
               return (
               <label className={`installed-mod-card ${selected ? "selected" : ""}`} key={isWorkshopMod ? workshopKey(mod) : mod.folderName}>
                 <input
@@ -2884,67 +2871,28 @@ function ModsLibrary({
                 <InstalledModThumbnail mod={mod} previewMode={previewMode} />
                 <span className="installed-mod-copy">
                   <strong title={mod.name}>{mod.name}</strong>
-                  <small title={`${mod.id} · ${mod.folderName}`}>{mod.id} · {mod.folderName}{mod.version ? ` · v${mod.version}` : ""}{isWorkshopMod ? ` · #${mod.workshopItemId}` : ""}</small>
-                  <span className="installed-mod-meta">
-                    <span className="build-list">
-                      {mod.supportedBuilds.length ? mod.supportedBuilds.map((build) => `B${build}`).join(" · ") : t("Não indicado")}
-                    </span>
-                    {isWorkshopMod
-                      ? <span className="package-badge workshop-badge">{t("Workshop")}</span>
-                      : <span className={`package-badge ${snapshot?.packageKnown ? mod.inLastPackage ? "in-package" : "outside-package" : "unknown-package"}`}>
-                          {snapshot?.packageKnown ? mod.inLastPackage ? t("No pacote") : t("Fora do pacote") : t("Sem sincronização")}
-                        </span>}
+                  <small title={modDetails}>{modDetails}</small>
+                </span>
+                <span className="installed-mod-meta">
+                  <span className="build-list" title={t("Versões compatíveis")}>
+                    {mod.supportedBuilds.length ? mod.supportedBuilds.map((build) => `B${build}`).join(" · ") : t("Não indicado")}
                   </span>
+                  {isWorkshopMod
+                    ? <span className="package-badge workshop-badge">{t("Workshop")}</span>
+                    : <span className={`package-badge ${snapshot?.packageKnown ? mod.inLastPackage ? "in-package" : "outside-package" : "unknown-package"}`}>
+                        {snapshot?.packageKnown ? mod.inLastPackage ? t("No pacote") : t("Fora do pacote") : t("Sem sincronização")}
+                      </span>}
                 </span>
               </label>
               );
             })}
           </div>
 
-        </div>
-
-        <aside className="mods-side-column" aria-label={t("Controles de mods e pacote")}>
-          <div className="mods-preset-row">
-            <label className="mods-preset-control">
-              <span>{t("Preset do jogo")}</span>
-              <select
-                value={selectedPresetName}
-                onChange={(event) => setSelectedPresetName(event.target.value)}
-                disabled={!presets.length || loadingCurrentSource || busy || appUpdating}
-                aria-label={t("Preset do jogo")}
-              >
-                <option value="">
-                  {presets.length
-                    ? t("Sem preset — lista ativa inalterada")
-                    : t(snapshot?.presetError ? "Não foi possível ler os presets do jogo." : "Nenhum preset encontrado")}
-                </option>
-                {presets.map((preset) => (
-                  <option key={preset.name} value={preset.name}>
-                    {preset.name} · {preset.modIds.length}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              className="folder-button preset-activate-button"
-              type="button"
-              onClick={() => void activateSelectedPreset()}
-              disabled={!selectedPreset || !modsPath || gameRunning || busy || appUpdating || previewMode || activatingPreset}
-              aria-busy={activatingPreset}
-            >
-              {activatingPreset ? <span className="button-spinner small" aria-hidden="true" /> : <CircleCheck aria-hidden="true" />}
-              {t(activatingPreset ? "Ativando preset..." : "Ativar preset")}
-            </button>
-            <small className={`mods-preset-note${snapshot?.presetError ? " error" : ""}`}>
-              {t(snapshot?.presetError ?? "Ativar um preset substitui a lista ativa do jogo. Os presets salvos não serão alterados.")}
-            </small>
-          </div>
-
           <div className="mods-controls">
             <span className="mods-result-count">
-              {t("{count} selecionados", { count: selectedCount })}
+              {t(filteredMods.length === 1 ? "{count} resultado" : "{count} resultados", { count: filteredMods.length })} · {t(selectedCount ? "{count} selecionados" : "Nenhum selecionado", { count: selectedCount })}
             </span>
-            {modsSource === "local" ? (
+            {selectedCount > 0 && (modsSource === "local" ? (
               <button className="remove-selected-button" type="button" onClick={() => setPendingRemoval(selectedMods)} disabled={!selectedMods.length || gameRunning || busy || appUpdating || previewMode}>
                 <TrashIcon /> {t("Remover selecionados")}
               </button>
@@ -2953,33 +2901,26 @@ function ModsLibrary({
                 {preparingWorkshopImport || operation === "workshop" ? <span className="button-spinner small" aria-hidden="true" /> : <Package aria-hidden="true" />}
                 {t(preparingWorkshopImport ? "Preparando cópia…" : operation === "workshop" ? "Copiando mods…" : "Instalar localmente")}
               </button>
-            )}
+            ))}
           </div>
 
+        </div>
+
+        <aside className="mods-side-column" aria-label={t("Controles de mods e pacote")}>
           <div className="mods-package-row">
             <div className="package-row-copy">
+              <h2>{t("Pacote de mods")}</h2>
               <div className={`package-version-status ${versionDisplay.tone}`} role="status" aria-live="polite">
                 <span className="package-version-mark" aria-hidden="true">
                   {checkingPackageVersion ? <span className="button-spinner small" /> : <PackageVersionIcon state={packageVersion.state} />}
                 </span>
                 <span className="package-version-copy">
                   <strong>{versionDisplay.title}</strong>
-                  <small>{versionDisplay.description}</small>
+                  <small>{!checkingPackageVersion && packageVersion.state === "updateAvailable" ? t("O pacote mudou ou há mods faltando.") : versionDisplay.description}</small>
                 </span>
               </div>
-              <p>{t("Atualize todos os mods do pacote. Os que saírem dele continuam instalados até você removê-los aqui.")}</p>
             </div>
             <div className="actions">
-              {(packageVersion.state !== "unknown" || checkingPackageVersion) && (
-                <button
-                  className="check-package-button"
-                  type="button"
-                  onClick={onCheckPackageVersion}
-                  disabled={checkingPackageVersion || busy || appUpdating || previewMode}
-                >
-                  {t("Verificar")}
-                </button>
-              )}
               <button
                 className="primary-button"
                 type="button"
@@ -2987,9 +2928,19 @@ function ModsLibrary({
                 disabled={!modsPath || gameRunning || checkingPackageVersion || busy || appUpdating || previewMode}
                 aria-busy={operation === "mods"}
               >
-                <span>{operation === "mods" ? t("Atualizando mods...") : t("Instalar / atualizar pacote")}</span>
+                <span>{operation === "mods" ? t("Atualizando mods...") : t(packageVersion.state === "notInstalled" || packageVersion.state === "unknown" ? "Instalar pacote" : "Atualizar pacote")}</span>
                 {operation === "mods" ? <span className="button-spinner" aria-hidden="true" /> : <DownloadIcon />}
               </button>
+              {(packageVersion.state !== "unknown" || checkingPackageVersion) && (
+                <button
+                  className="check-package-button"
+                  type="button"
+                  onClick={onCheckPackageVersion}
+                  disabled={checkingPackageVersion || busy || appUpdating || previewMode}
+                >
+                  <RefreshIcon aria-hidden="true" /> {t("Verificar novamente")}
+                </button>
+              )}
               {busy && operation !== "remove" && (
                 <button className="cancel-button" type="button" onClick={onCancel} disabled={operation === "game" || progress?.stage === "installing"}>
                   {t(cancellingLabel(operation, progress, cancelling))}
@@ -2997,6 +2948,44 @@ function ModsLibrary({
               )}
             </div>
           </div>
+
+          {!busy && (
+            <div className="mods-preset-row">
+              <label className="mods-preset-control">
+                <span title={t("Ativar um preset substitui a lista ativa do jogo. Os presets salvos não serão alterados.")}>{t("Preset do jogo")} <Info aria-hidden="true" /></span>
+                <select
+                  value={selectedPresetName}
+                  onChange={(event) => setSelectedPresetName(event.target.value)}
+                  disabled={!presets.length || loadingCurrentSource || busy || appUpdating}
+                  aria-label={t("Preset do jogo")}
+                >
+                  <option value="">
+                    {presets.length
+                      ? t("Seleção manual")
+                      : t(snapshot?.presetError ? "Não foi possível ler os presets do jogo." : "Nenhum preset encontrado")}
+                  </option>
+                  {presets.map((preset) => (
+                    <option key={preset.name} value={preset.name}>
+                      {preset.name} · {preset.modIds.length}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                className="folder-button preset-activate-button"
+                type="button"
+                onClick={() => void activateSelectedPreset()}
+                disabled={!selectedPreset || !modsPath || gameRunning || busy || appUpdating || previewMode || activatingPreset}
+                aria-busy={activatingPreset}
+              >
+                {activatingPreset ? <span className="button-spinner small" aria-hidden="true" /> : <CircleCheck aria-hidden="true" />}
+                {t(activatingPreset ? "Ativando preset..." : "Aplicar preset")}
+              </button>
+              <small className={`mods-preset-note${snapshot?.presetError ? " error" : ""}`}>
+                {t(snapshot?.presetError ?? "Escolha um preset salvo no jogo.")}
+              </small>
+            </div>
+          )}
 
           {busy && progress && (
             <div className="progress-panel">
@@ -3024,18 +3013,38 @@ function ModsLibrary({
             </div>
           )}
 
+          <div className="mods-help">
+            <p className="mods-footnote"><Info aria-hidden="true" />{t("Feche o jogo para alterar os mods.")}</p>
+            <details>
+              <summary>{t("Saiba mais")}</summary>
+              <div className="mods-help-content">
+                <p>{t("Atualize todos os mods do pacote. Os que saírem dele continuam instalados até você removê-los aqui.")}</p>
+                <p>{t("Ativar um preset substitui a lista ativa do jogo. Os presets salvos não serão alterados.")}</p>
+                <p>{t("Os mods são copiados para a pasta local; a versão do Workshop é mantida.")}</p>
+              </div>
+            </details>
+          </div>
         </aside>
       </div>
 
-      <p className="mods-footnote">
-        {t(modsSource === "workshop"
-          ? gameRunning
-            ? "O Project Zomboid está aberto. Feche-o antes de copiar mods do Workshop."
-            : "Os mods são copiados para a pasta local; a versão do Workshop é mantida."
-          : gameRunning
-            ? "O Project Zomboid está aberto. Feche-o ou encerre-o à força antes de atualizar, remover mods ou ativar um preset."
-            : "Feche o jogo antes de atualizar, remover mods ou ativar um preset. Os presets salvos no jogo não serão alterados.")}
-      </p>
+      <div className="mods-path-row">
+        <div className="folder-icon" aria-hidden="true"><FolderIcon /></div>
+        <div className="folder-copy">
+          <span>{t(modsSource === "workshop" ? "Destino dos mods locais" : "Pasta de mods")}</span>
+          <strong title={modsPath ?? undefined}>{modsPath ?? t("Carregando caminho…")}</strong>
+        </div>
+        <button
+          className="folder-button folder-open-button"
+          type="button"
+          onClick={onOpenModsFolder}
+          disabled={!modsPath || foldersDisabled}
+          aria-label={t("Abrir pasta de mods")}
+          title={t("Abrir pasta de mods")}
+        >
+          <OpenFolderIcon />
+          {t("Abrir pasta")}
+        </button>
+      </div>
 
       {pendingWorkshopImport && (
         <div className="modal-backdrop">

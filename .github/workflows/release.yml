@@ -77,15 +77,11 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: Project Zomboid Launcher ${{ github.ref_name }}
           releaseBody: |
-            ## New
-            - Added a launcher notification button with notes for the five latest stable releases.
-            - Added a Steam Workshop view to the Mods page, with search, thumbnails, and multi-selection.
-            - Copy selected Workshop mods into the local mods folder while keeping the Workshop copies intact.
-            - Automatically include Workshop dependencies; local copies satisfy dependencies, and conflicting local folders require confirmation before replacement.
-
             ## Improvements
-            - Added progress reporting and cancellation while copying Workshop mods.
-            - Added path validation and staged installation so an interrupted copy does not leave partially installed mods.
+            - Reorganized the Mods page into a dedicated mod list and a separate controls column, giving the list more room and reducing competing panels.
+            - Moved search, filters, source selection, and selection actions next to the list they control; each mod row now keeps its name and package status easy to scan.
+            - Simplified package update and saved preset controls, with clearer labels and less repeated explanatory text.
+            - Moved the mods folder shortcut to a compact footer and added expandable help for package updates, presets, and Workshop copies.
           releaseDraft: true
           uploadUpdaterJson: true
           uploadWorkflowArtifacts: true
