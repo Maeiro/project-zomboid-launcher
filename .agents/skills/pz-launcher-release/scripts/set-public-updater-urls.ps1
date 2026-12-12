@@ -5,9 +5,21 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repository = 'Maeiro/project-zomboid-launcher'
-$releaseJson = & gh api "repos/$repository/releases/tags/$Tag"
-if ($LASTEXITCODE -ne 0) { throw "Could not read release $Tag." }
-$release = $releaseJson | ConvertFrom-Json
+$release = $null
+for ($attempt = 1; $attempt -le 4; $attempt++) {
+    $releaseListJson = & gh api "repos/$repository/releases?per_page=100"
+    if ($LASTEXITCODE -eq 0) {
+        $releaseList = @($releaseListJson | ConvertFrom-Json)
+        $matches = @($releaseList | Where-Object { $_.tag_name -eq $Tag })
+        if ($matches.Count -gt 1) { throw "Found multiple releases for tag $Tag." }
+        if ($matches.Count -eq 1) {
+            $release = $matches[0]
+            break
+        }
+    }
+    if ($attempt -lt 4) { Start-Sleep -Seconds 2 }
+}
+if ($null -eq $release) { throw "Could not find release $Tag in the GitHub releases list." }
 $directory = Join-Path ([IO.Path]::GetTempPath()) ('pz-updater-urls-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $directory | Out-Null
 & gh release download $Tag --repo $repository --pattern latest.json --dir $directory
@@ -33,11 +45,12 @@ foreach ($entry in $entries) {
     if ($LASTEXITCODE -ne 0) { throw 'Could not download installer signature.' }
     $publishedSignature = (Get-Content -LiteralPath (Join-Path $directory $signature[0].name) -Raw).Trim()
     if ($publishedSignature -cne $entry.Value.signature.Trim()) { throw 'Manifest and installer signatures differ.' }
-    if ($entry.Value.url -cne $asset[0].browser_download_url) {
-        $entry.Value.url = $asset[0].browser_download_url
+    $publicDownloadUrl = "https://github.com/$repository/releases/download/$Tag/$([uri]::EscapeDataString($asset[0].name))"
+    if ($entry.Value.url -cne $publicDownloadUrl) {
+        $entry.Value.url = $publicDownloadUrl
         $changed = $true
     }
-    Write-Output "$($entry.Name): $($entry.Value.url)"
+    Write-Output "$($entry.Name): $publicDownloadUrl"
 }
 if (!$changed) { Write-Output 'Manifest already uses public download URLs.'; return }
 Copy-Item -LiteralPath $path -Destination (Join-Path $directory 'latest.original.json')
