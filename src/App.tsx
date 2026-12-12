@@ -6,6 +6,7 @@ import { check, type Update as TauriUpdate } from "@tauri-apps/plugin-updater";
 import { createPortal } from "react-dom";
 import {
   ArrowRight,
+  Bell,
   CircleAlert,
   CircleArrowUp,
   CircleCheck,
@@ -75,7 +76,7 @@ type LauncherSettings = {
 };
 
 type InstallProgress = {
-  stage: "downloading" | "extracting" | "installing" | "removing" | "complete";
+  stage: "downloading" | "extracting" | "copying" | "installing" | "removing" | "complete";
   completed: number;
   total: number;
 };
@@ -91,6 +92,42 @@ type ModInstallSummary = {
 type InstalledMod = ModInstallSummary & {
   hasThumbnail: boolean;
   inLastPackage: boolean;
+};
+
+type WorkshopMod = {
+  workshopItemId: string;
+  folderName: string;
+  id: string;
+  availableModIds: string[];
+  name: string;
+  version: string | null;
+  supportedBuilds: string[];
+  requiredModIds: string[];
+  hasThumbnail: boolean;
+};
+
+type WorkshopModSelection = {
+  workshopItemId: string;
+  folderName: string;
+};
+
+type WorkshopModImportEntry = {
+  workshopItemId: string;
+  folderName: string;
+  id: string;
+  name: string;
+  isDependency: boolean;
+};
+
+type WorkshopModImportPlan = {
+  entries: WorkshopModImportEntry[];
+  replacementFolders: string[];
+  unresolvedDependencies: string[];
+};
+
+type WorkshopModImportResult = {
+  entries: WorkshopModImportEntry[];
+  unresolvedDependencies: string[];
 };
 
 type InstalledModsSnapshot = {
@@ -123,11 +160,19 @@ type RemoveModsResult = {
 };
 
 type Page = "game" | "mods" | "settings";
-type Operation = "game" | "mods" | "remove" | null;
+type Operation = "game" | "mods" | "remove" | "workshop" | null;
 type InstallationAction = "moving" | "deleting" | null;
 type ModFilter = "all" | "package" | "outside";
+type ModsSource = "local" | "workshop";
 type AppUpdateState = "checking" | "current" | "available" | "installing" | "restarting" | "error";
 type GameProcessState = "checking" | "running" | "notRunning" | "unavailable";
+
+type LauncherReleaseNote = {
+  version: string;
+  title: string;
+  publishedAt: string | null;
+  body: string;
+};
 
 const previewMods: InstalledModsSnapshot = {
   packageKnown: true,
@@ -172,6 +217,12 @@ function formatFileSize(bytes: number, language: Language) {
   const value = bytes >= gigabyte ? bytes / gigabyte : bytes / 1_000_000;
   const unit = bytes >= gigabyte ? "GB" : "MB";
   return value.toLocaleString(language, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + " " + unit;
+}
+
+function formatReleaseDate(value: string, language: Language) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat(language, { dateStyle: "medium" }).format(date);
 }
 
 function progressPercent(progress: InstallProgress | null) {
@@ -264,6 +315,8 @@ function App() {
     modsPreview ? previewMods : null,
   );
   const [modsLoading, setModsLoading] = useState(false);
+  const [workshopMods, setWorkshopMods] = useState<WorkshopMod[] | null>(null);
+  const [workshopLoading, setWorkshopLoading] = useState(false);
   const [packageVersion, setPackageVersion] = useState<ModPackageUpdateStatus>(
     modsPreview ? { state: "updateAvailable" } : { state: "unknown" },
   );
@@ -276,6 +329,11 @@ function App() {
   const [appUpdateError, setAppUpdateError] = useState("");
   const [appUpdateProgress, setAppUpdateProgress] = useState<number | null>(null);
   const appUpdateCheckRef = useRef<Promise<void> | null>(null);
+  const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
+  const [releaseNotes, setReleaseNotes] = useState<LauncherReleaseNote[] | null>(null);
+  const [releaseNotesLoading, setReleaseNotesLoading] = useState(false);
+  const [releaseNotesError, setReleaseNotesError] = useState("");
+  const releaseNotesRequestRef = useRef<Promise<void> | null>(null);
   const [progress, setProgress] = useState<InstallProgress | null>(null);
   const [operation, setOperation] = useState<Operation>(null);
   const [launching, setLaunching] = useState(preview === "launching");
@@ -401,6 +459,75 @@ function App() {
     }
   }
 
+  async function refreshWorkshopMods() {
+    setWorkshopLoading(true);
+    try {
+      const mods = previewMode
+        ? []
+        : await invoke<WorkshopMod[]>("get_workshop_mods");
+      setWorkshopMods(mods);
+      return mods;
+    } finally {
+      setWorkshopLoading(false);
+    }
+  }
+
+  async function prepareWorkshopModImport(selections: WorkshopModSelection[]) {
+    try {
+      return await invoke<WorkshopModImportPlan>("prepare_workshop_mod_import", { selections });
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+      throw error;
+    }
+  }
+
+  async function importWorkshopMods(
+    selections: WorkshopModSelection[],
+    replaceFolders: string[],
+  ): Promise<boolean> {
+    setMessage("");
+    setOperation("workshop");
+    setCancelling(false);
+    setProgress({ stage: "copying", completed: 0, total: 0 });
+    try {
+      const result = await invoke<WorkshopModImportResult>("install_workshop_mods", {
+        selections,
+        replaceFolders,
+      });
+      const dependencies = result.entries.filter((entry) => entry.isDependency).length;
+      const unresolved = result.unresolvedDependencies.join(", ");
+      const complete = language === "pt-BR"
+        ? `${result.entries.length} mods instalados localmente; ${dependencies} dependências incluídas.`
+        : `${result.entries.length} mods installed locally; ${dependencies} dependencies included.`;
+      const warning = result.unresolvedDependencies.length
+        ? language === "pt-BR"
+          ? ` Dependências não encontradas ou ambíguas: ${unresolved}.`
+          : ` Dependencies not found or ambiguous: ${unresolved}.`
+        : "";
+      setMessage(complete + warning);
+      setMessageType(result.unresolvedDependencies.length ? "warning" : "success");
+      try {
+        await refreshInstalledMods();
+      } catch {
+        setMessage((current) => `${current} ${language === "pt-BR" ? "Não foi possível atualizar a lista local." : "Could not refresh the local list."}`);
+        setMessageType("warning");
+      }
+      return true;
+    } catch (error) {
+      const text = String(error);
+      setMessage(text.includes("cancelada")
+        ? language === "pt-BR" ? "Cópia cancelada. Você pode tentar novamente quando quiser." : "Copy cancelled. You can try again whenever you want."
+        : text);
+      setMessageType(text.includes("cancelada") ? "success" : "error");
+      return false;
+    } finally {
+      setOperation(null);
+      setCancelling(false);
+      setProgress(null);
+    }
+  }
+
   async function checkPackageVersion(): Promise<ModPackageUpdateStatus> {
     if (previewMode) return packageVersion;
     if (packageCheckPromiseRef.current) return packageCheckPromiseRef.current;
@@ -505,6 +632,45 @@ function App() {
       void checkAppUpdate();
     }
   }
+
+  function loadReleaseNotes(refresh = false): Promise<void> {
+    if (releaseNotesRequestRef.current) return releaseNotesRequestRef.current;
+    if (!refresh && releaseNotes !== null) return Promise.resolve();
+    if (previewMode) {
+      setReleaseNotes([]);
+      return Promise.resolve();
+    }
+
+    setReleaseNotesLoading(true);
+    setReleaseNotesError("");
+    const request = invoke<LauncherReleaseNote[]>("get_launcher_release_notes")
+      .then(setReleaseNotes)
+      .catch((error: unknown) => {
+        setReleaseNotesError(String(error));
+      })
+      .finally(() => {
+        setReleaseNotesLoading(false);
+        releaseNotesRequestRef.current = null;
+      });
+    releaseNotesRequestRef.current = request;
+    return request;
+  }
+
+  function openReleaseNotes() {
+    setReleaseNotesOpen(true);
+    void loadReleaseNotes();
+  }
+
+  useEffect(() => {
+    if (!releaseNotesOpen) return;
+
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") setReleaseNotesOpen(false);
+    }
+
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [releaseNotesOpen]);
 
   async function refreshMods() {
     await Promise.all([refreshInstalledMods(), checkPackageVersion()]);
@@ -1179,9 +1345,11 @@ function App() {
             : t("Não foi possível concluir a atualização. Tente novamente ou continue sem atualizar.");
   const percent = progressPercent(progress);
   const progressTitle = t(progress?.stage === "installing"
-    ? "Atualizando a pasta de mods"
+    ? operation === "workshop" ? "Instalando mods localmente" : "Atualizando a pasta de mods"
     : progress?.stage === "removing"
       ? "Removendo mods selecionados"
+    : progress?.stage === "copying"
+      ? "Copiando mods do Workshop"
     : progress?.stage === "extracting"
       ? operation === "mods" ? "Extraindo mods" : "Preparando os arquivos"
       : operation === "mods" ? "Baixando mods" : "Baixando o pacote");
@@ -1208,6 +1376,8 @@ function App() {
       ? "Atualizando mods..."
     : operation === "remove"
       ? "Removendo mods..."
+    : operation === "workshop"
+      ? "Copiando mods..."
     : busy
       ? progress?.stage === "installing"
         ? "Finalizando..."
@@ -1295,6 +1465,17 @@ function App() {
           <img className="brand-logo" src={logoImage} alt="Project Zomboid" />
           <span className="brand-divider" />
           <span className="launcher-label">LAUNCHER</span>
+          <button
+            className="release-notes-trigger"
+            type="button"
+            onClick={openReleaseNotes}
+            aria-label={t("Notas da versão")}
+            title={t("Notas da versão")}
+            aria-haspopup="dialog"
+            aria-expanded={releaseNotesOpen}
+          >
+            <Bell aria-hidden="true" />
+          </button>
         </div>
         <div className="topbar-actions">
           <nav className="section-tabs" role="tablist" aria-label={t("Seções do launcher")}>
@@ -1394,6 +1575,8 @@ function App() {
             onOpenModsFolder={() => void openFolderInExplorer("mods")}
             snapshot={modsLibrary}
             loading={modsLoading}
+            workshopMods={workshopMods}
+            workshopLoading={workshopLoading}
             busy={busy}
             appUpdating={appUpdating}
             operation={operation}
@@ -1404,12 +1587,16 @@ function App() {
             previewMode={previewMode}
             packageVersion={packageVersion}
             checkingPackageVersion={checkingPackageVersion}
-            onRefresh={() => {
-              void refreshMods().catch((error) => {
+            onRefresh={(source) => {
+              const refresh = source === "local" ? refreshMods() : refreshWorkshopMods();
+              void refresh.catch((error) => {
                 setMessage(String(error));
                 setMessageType("error");
               });
             }}
+            onLoadWorkshopMods={refreshWorkshopMods}
+            onPrepareWorkshopImport={prepareWorkshopModImport}
+            onImportWorkshopMods={importWorkshopMods}
             onCheckPackageVersion={() => void checkPackageVersion()}
             onInstall={() => void installMods()}
             onActivatePreset={activateModPreset}
@@ -1525,14 +1712,14 @@ function App() {
                     {t("{completed} de {total} mods {action}", {
                       completed: progress.completed,
                       total: progress.total,
-                      action: t(progress.stage === "removing" ? "removidos" : "atualizados"),
+                      action: t(progress.stage === "removing" ? "removidos" : operation === "workshop" ? "instalados" : "atualizados"),
                     })}
                   </span>
                 ) : (
                   <>
                     <span>
                       {formatFileSize(progress.completed, language)}{" "}
-                      {t(progress.stage === "extracting" ? "extraídos" : "baixados")}
+                      {t(progress.stage === "extracting" ? "extraídos" : progress.stage === "copying" ? "copiados" : "baixados")}
                     </span>
                     <span>{progress.total > 0 ? formatFileSize(progress.total, language) : ""}</span>
                   </>
@@ -1806,6 +1993,72 @@ function App() {
                 {forceStoppingGame ? <span className="button-spinner small" aria-hidden="true" /> : null}
                 {t(forceStoppingGame ? "Encerrando o jogo..." : "Forçar encerramento")}
               </button>
+            </div>
+          </section>
+        </div>
+      )}
+      {releaseNotesOpen && (
+        <div className="modal-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setReleaseNotesOpen(false);
+        }}>
+          <section className="release-notes-modal" role="dialog" aria-modal="true" aria-labelledby="release-notes-title">
+            <button className="modal-close" type="button" onClick={() => setReleaseNotesOpen(false)} aria-label={t("Fechar")} title={t("Fechar")}>
+              <CloseIcon />
+            </button>
+            <div className="release-notes-heading">
+              <div>
+                <span className="mods-eyebrow">{t("ATUALIZAÇÕES DO LAUNCHER")}</span>
+                <h2 id="release-notes-title">{t("Notas da versão")}</h2>
+                <p>{t("As notas das cinco versões estáveis mais recentes.")}</p>
+              </div>
+              <button className="folder-button release-notes-refresh" type="button" onClick={() => void loadReleaseNotes(true)} disabled={releaseNotesLoading || previewMode}>
+                {releaseNotesLoading ? <span className="button-spinner small" aria-hidden="true" /> : <RefreshIcon />}
+                {t("Atualizar")}
+              </button>
+            </div>
+            <div className="release-notes-content" aria-live="polite" aria-busy={releaseNotesLoading}>
+              {releaseNotesLoading ? (
+                <div className="release-notes-state"><span className="button-spinner" aria-hidden="true" /><strong>{t("Carregando notas da versão…")}</strong></div>
+              ) : releaseNotesError ? (
+                <div className="release-notes-state error" role="alert">
+                  <CircleAlert aria-hidden="true" />
+                  <strong>{t("Não foi possível carregar as notas da versão.")}</strong>
+                  <span>{t(releaseNotesError)}</span>
+                  <button className="folder-button" type="button" onClick={() => void loadReleaseNotes(true)}>{t("Tentar novamente")}</button>
+                </div>
+              ) : releaseNotes?.length ? (
+                releaseNotes.map((note) => (
+                  <article className="release-note-card" key={note.version}>
+                    <div className="release-note-meta">
+                      <span className="release-note-version">{note.version}</span>
+                      {note.publishedAt && (
+                        <time dateTime={note.publishedAt}>
+                          {formatReleaseDate(note.publishedAt, language)}
+                        </time>
+                      )}
+                    </div>
+                    <h3>{note.title || note.version}</h3>
+                    {note.body.trim() ? (
+                      <div className="release-note-body">
+                        {note.body.split(/\r?\n/).map((line, index) => {
+                          const heading = line.match(/^\s{0,3}#{1,3}\s+(.*)$/);
+                          const bullet = line.match(/^\s*[-*+]\s+(.*)$/);
+                          const content = (heading?.[1] ?? bullet?.[1] ?? line)
+                            .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+                            .replace(/[*_`~]/g, "");
+                          if (!content.trim()) return null;
+                          if (heading) return <h4 key={index}>{content}</h4>;
+                          return <p className={bullet ? "release-note-bullet" : ""} key={index}>{content}</p>;
+                        })}
+                      </div>
+                    ) : (
+                      <p className="release-note-empty">{t("Não há detalhes publicados para esta versão.")}</p>
+                    )}
+                  </article>
+                ))
+              ) : (
+                <div className="release-notes-state"><Info aria-hidden="true" /><strong>{t("Nenhuma atualização publicada ainda.")}</strong></div>
+              )}
             </div>
           </section>
         </div>
@@ -2312,6 +2565,8 @@ type ModsLibraryProps = {
   onOpenModsFolder: () => void;
   snapshot: InstalledModsSnapshot | null;
   loading: boolean;
+  workshopMods: WorkshopMod[] | null;
+  workshopLoading: boolean;
   busy: boolean;
   appUpdating: boolean;
   operation: Operation;
@@ -2322,7 +2577,10 @@ type ModsLibraryProps = {
   previewMode: boolean;
   packageVersion: ModPackageUpdateStatus;
   checkingPackageVersion: boolean;
-  onRefresh: () => void;
+  onRefresh: (source: ModsSource) => void;
+  onLoadWorkshopMods: () => Promise<WorkshopMod[]>;
+  onPrepareWorkshopImport: (selections: WorkshopModSelection[]) => Promise<WorkshopModImportPlan>;
+  onImportWorkshopMods: (selections: WorkshopModSelection[], replaceFolders: string[]) => Promise<boolean>;
   onCheckPackageVersion: () => void;
   onInstall: () => void;
   onActivatePreset: (presetName: string) => Promise<void>;
@@ -2338,6 +2596,8 @@ function ModsLibrary({
   onOpenModsFolder,
   snapshot,
   loading,
+  workshopMods,
+  workshopLoading,
   busy,
   appUpdating,
   operation,
@@ -2349,6 +2609,9 @@ function ModsLibrary({
   packageVersion,
   checkingPackageVersion,
   onRefresh,
+  onLoadWorkshopMods,
+  onPrepareWorkshopImport,
+  onImportWorkshopMods,
   onCheckPackageVersion,
   onInstall,
   onActivatePreset,
@@ -2356,15 +2619,27 @@ function ModsLibrary({
   onRemove,
 }: ModsLibraryProps) {
   const t = (source: string, values?: TranslationValues) => translate(language, source, values);
+  const [modsSource, setModsSource] = useState<ModsSource>("local");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ModFilter>("all");
   const [selectedPresetName, setSelectedPresetName] = useState("");
   const [activatingPreset, setActivatingPreset] = useState(false);
   const [selectedFolders, setSelectedFolders] = useState<string[]>([]);
+  const [selectedWorkshopKeys, setSelectedWorkshopKeys] = useState<string[]>([]);
+  const [workshopLoadError, setWorkshopLoadError] = useState("");
+  const [pendingWorkshopImport, setPendingWorkshopImport] = useState<{
+    plan: WorkshopModImportPlan;
+    selections: WorkshopModSelection[];
+  } | null>(null);
+  const [preparingWorkshopImport, setPreparingWorkshopImport] = useState(false);
   const [pendingRemoval, setPendingRemoval] = useState<InstalledMod[] | null>(null);
   const visibleSelectionRef = useRef<HTMLInputElement>(null);
-  const mods = snapshot?.mods ?? [];
+  const localMods = snapshot?.mods ?? [];
+  const mods: Array<InstalledMod | WorkshopMod> = modsSource === "local"
+    ? localMods
+    : workshopMods ?? [];
   const presets = snapshot?.presets ?? [];
+  const loadingCurrentSource = modsSource === "local" ? loading : workshopLoading;
   const selectedPreset = presets.find((preset) => preset.name === selectedPresetName) ?? null;
   const filteredMods = useMemo(() => {
     const search = query.trim().toLocaleLowerCase();
@@ -2372,17 +2647,28 @@ function ModsLibrary({
       const matchesSearch = !search
         || [mod.name, mod.id, mod.folderName, mod.version ?? ""]
           .some((value) => value.toLocaleLowerCase().includes(search));
-      const matchesFilter = filter === "all"
-        || (filter === "package" && mod.inLastPackage)
-        || (filter === "outside" && !mod.inLastPackage);
+      const matchesFilter = modsSource === "workshop"
+        || filter === "all"
+        || ("inLastPackage" in mod && filter === "package" && mod.inLastPackage)
+        || ("inLastPackage" in mod && filter === "outside" && !mod.inLastPackage);
       return matchesSearch && matchesFilter;
     });
-  }, [filter, mods, query]);
-  const selectedVisibleCount = filteredMods.filter((mod) => selectedFolders.includes(mod.folderName)).length;
+  }, [filter, mods, modsSource, query]);
+  const workshopKey = (mod: WorkshopMod) => `${mod.workshopItemId}:${mod.folderName.toLocaleLowerCase()}`;
+  const selectedVisibleCount = filteredMods.filter((mod) => modsSource === "local"
+    ? selectedFolders.includes(mod.folderName)
+    : "workshopItemId" in mod && selectedWorkshopKeys.includes(workshopKey(mod))).length;
   const allVisibleSelected = filteredMods.length > 0
     && selectedVisibleCount === filteredMods.length;
-  const selectedMods = mods.filter((mod) => selectedFolders.includes(mod.folderName));
+  const selectedMods = localMods.filter((mod) => selectedFolders.includes(mod.folderName));
+  const selectedWorkshopMods = (workshopMods ?? []).filter((mod) => selectedWorkshopKeys.includes(workshopKey(mod)));
+  const selectedCount = modsSource === "local" ? selectedFolders.length : selectedWorkshopKeys.length;
   const versionDisplay = packageVersionDisplay(packageVersion, checkingPackageVersion, language);
+
+  useEffect(() => {
+    if (modsSource !== "workshop" || workshopMods !== null || workshopLoading || workshopLoadError || previewMode) return;
+    void onLoadWorkshopMods().catch((error) => setWorkshopLoadError(String(error)));
+  }, [modsSource, onLoadWorkshopMods, previewMode, workshopLoadError, workshopLoading, workshopMods]);
 
   useEffect(() => {
     if (visibleSelectionRef.current) {
@@ -2392,22 +2678,36 @@ function ModsLibrary({
 
   useEffect(() => {
     setSelectedFolders((current) => {
-      const next = current.filter((folder) => mods.some((mod) => mod.folderName === folder));
+      const next = current.filter((folder) => localMods.some((mod) => mod.folderName === folder));
       return next.length === current.length ? current : next;
     });
-  }, [mods]);
+  }, [localMods]);
+
+  useEffect(() => {
+    setSelectedWorkshopKeys((current) => {
+      const keys = new Set((workshopMods ?? []).map(workshopKey));
+      const next = current.filter((key) => keys.has(key));
+      return next.length === current.length ? current : next;
+    });
+  }, [workshopMods]);
 
   useEffect(() => {
     if (!snapshot?.packageKnown) setFilter("all");
   }, [snapshot?.packageKnown]);
 
   function toggleVisibleSelection() {
-    const visibleFolders = filteredMods.map((mod) => mod.folderName);
-    setSelectedFolders((current) => {
-      if (allVisibleSelected) {
-        return current.filter((folder) => !visibleFolders.includes(folder));
-      }
-      return [...new Set([...current, ...visibleFolders])];
+    if (modsSource === "local") {
+      const visibleFolders = filteredMods.map((mod) => mod.folderName);
+      setSelectedFolders((current) => {
+        if (allVisibleSelected) return current.filter((folder) => !visibleFolders.includes(folder));
+        return [...new Set([...current, ...visibleFolders])];
+      });
+      return;
+    }
+    const visibleKeys = filteredMods.flatMap((mod) => "workshopItemId" in mod ? [workshopKey(mod)] : []);
+    setSelectedWorkshopKeys((current) => {
+      if (allVisibleSelected) return current.filter((key) => !visibleKeys.includes(key));
+      return [...new Set([...current, ...visibleKeys])];
     });
   }
 
@@ -2415,6 +2715,37 @@ function ModsLibrary({
     setSelectedFolders((current) => current.includes(folderName)
       ? current.filter((folder) => folder !== folderName)
       : [...current, folderName]);
+  }
+
+  function toggleWorkshopModSelection(mod: WorkshopMod) {
+    const key = workshopKey(mod);
+    setSelectedWorkshopKeys((current) => current.includes(key)
+      ? current.filter((selected) => selected !== key)
+      : [...current, key]);
+  }
+
+  async function prepareWorkshopImport() {
+    if (!selectedWorkshopMods.length || preparingWorkshopImport) return;
+    setPreparingWorkshopImport(true);
+    setWorkshopLoadError("");
+    try {
+      const selections = selectedWorkshopMods.map(({ workshopItemId, folderName }) => ({ workshopItemId, folderName }));
+      const plan = await onPrepareWorkshopImport(selections);
+      setPendingWorkshopImport({ plan, selections });
+    } catch {
+      return;
+    } finally {
+      setPreparingWorkshopImport(false);
+    }
+  }
+
+  async function confirmWorkshopImport() {
+    if (!pendingWorkshopImport) return;
+    const { plan, selections } = pendingWorkshopImport;
+    setPendingWorkshopImport(null);
+    if (await onImportWorkshopMods(selections, plan.replacementFolders)) {
+      setSelectedWorkshopKeys([]);
+    }
   }
 
   async function activateSelectedPreset() {
@@ -2445,9 +2776,11 @@ function ModsLibrary({
         <div>
           <h1>{t("Mods instalados")}</h1>
           <span className="mods-count">
-            {loading
-              ? t("Lendo a pasta de mods…")
-              : t(mods.length === 1 ? "{count} mod instalado" : "{count} mods instalados", { count: mods.length })}
+            {loadingCurrentSource
+              ? t(modsSource === "workshop" ? "Lendo mods do Workshop…" : "Lendo a pasta de mods…")
+              : modsSource === "workshop"
+                ? t(mods.length === 1 ? "{count} mod do Workshop" : "{count} mods do Workshop", { count: mods.length })
+                : t(mods.length === 1 ? "{count} mod instalado" : "{count} mods instalados", { count: mods.length })}
           </span>
         </div>
         <div className="mods-heading-tools">
@@ -2456,14 +2789,17 @@ function ModsLibrary({
             <input aria-label={t("Buscar mods instalados")} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("Buscar por nome, ID ou pasta")} />
             {query && <button type="button" onClick={() => setQuery("")} aria-label={t("Limpar busca")}><CloseIcon /></button>}
           </div>
-          <select value={filter} onChange={(event) => setFilter(event.target.value as ModFilter)} aria-label={t("Filtrar mods instalados")}>
+          <select value={filter} onChange={(event) => setFilter(event.target.value as ModFilter)} aria-label={t("Filtrar mods instalados")} disabled={modsSource === "workshop"}>
             <option value="all">{t("Todos os mods")}</option>
-            <option value="package" disabled={!snapshot?.packageKnown}>{t("No último pacote")}</option>
-            <option value="outside" disabled={!snapshot?.packageKnown}>{t("Fora do último pacote")}</option>
+            <option value="package" disabled={modsSource === "workshop" || !snapshot?.packageKnown}>{t("No último pacote")}</option>
+            <option value="outside" disabled={modsSource === "workshop" || !snapshot?.packageKnown}>{t("Fora do último pacote")}</option>
           </select>
         </div>
-        <button className="folder-button refresh-mods" type="button" onClick={onRefresh} disabled={loading || checkingPackageVersion || busy || appUpdating || previewMode}>
-          {loading ? <span className="button-spinner small" aria-hidden="true" /> : <RefreshIcon />}
+        <button className="folder-button refresh-mods" type="button" onClick={() => {
+          setWorkshopLoadError("");
+          onRefresh(modsSource);
+        }} disabled={loadingCurrentSource || checkingPackageVersion || busy || appUpdating || previewMode}>
+          {loadingCurrentSource ? <span className="button-spinner small" aria-hidden="true" /> : <RefreshIcon />}
           {t("Atualizar lista")}
         </button>
       </div>
@@ -2471,7 +2807,7 @@ function ModsLibrary({
       <div className="mods-path-row">
         <div className="folder-icon" aria-hidden="true"><FolderIcon /></div>
         <div className="folder-copy">
-          <span>{t("Pasta de mods")}</span>
+          <span>{t(modsSource === "workshop" ? "Destino dos mods locais" : "Pasta de mods")}</span>
           <strong title={modsPath ?? undefined}>{modsPath ?? t("Carregando caminho…")}</strong>
         </div>
         <button
@@ -2489,6 +2825,20 @@ function ModsLibrary({
 
       <div className="mods-workspace">
         <div className="mods-main-column">
+          <div className="mods-source-switch" role="group" aria-label={t("Origem dos mods")}>
+            <button type="button" className={modsSource === "local" ? "active" : ""} onClick={() => {
+              setModsSource("local");
+              setFilter("all");
+            }} aria-pressed={modsSource === "local"} disabled={busy || appUpdating}>
+              {t("Local")}
+            </button>
+            <button type="button" className={modsSource === "workshop" ? "active" : ""} onClick={() => {
+              setModsSource("workshop");
+              setFilter("all");
+            }} aria-pressed={modsSource === "workshop"} disabled={busy || appUpdating}>
+              {t("Steam Workshop")}
+            </button>
+          </div>
           <div className="installed-mod-list" aria-live="polite">
             {filteredMods.length > 0 && (
               <div className="installed-mod-head">
@@ -2507,38 +2857,48 @@ function ModsLibrary({
                 <span>{t(filteredMods.length === 1 ? "{count} resultado" : "{count} resultados", { count: filteredMods.length })}</span>
               </div>
             )}
-            {loading ? (
-              <div className="mods-empty"><span className="button-spinner" aria-hidden="true" /><strong>{t("Carregando mods instalados…")}</strong></div>
+            {loadingCurrentSource ? (
+              <div className="mods-empty"><span className="button-spinner" aria-hidden="true" /><strong>{t(modsSource === "workshop" ? "Lendo mods do Workshop…" : "Carregando mods instalados…")}</strong></div>
+            ) : modsSource === "workshop" && workshopLoadError ? (
+              <div className="mods-empty"><CircleAlert /><strong>{t("Não foi possível localizar os mods do Workshop")}</strong><span>{t(workshopLoadError)}</span></div>
             ) : filteredMods.length === 0 ? (
               <div className="mods-empty">
                 <FolderIcon />
-                <strong>{t(mods.length ? "Nenhum mod corresponde ao filtro" : "Nenhum mod encontrado nesta pasta")}</strong>
-                <span>{t("Instale mods pelo pacote ou confira a pasta indicada acima.")}</span>
+                <strong>{t(mods.length ? "Nenhum mod corresponde ao filtro" : modsSource === "workshop" ? "Nenhum mod encontrado no Workshop" : "Nenhum mod encontrado nesta pasta")}</strong>
+                <span>{t(modsSource === "workshop" ? "Mods do Workshop aparecerão aqui após o download pela Steam." : "Instale mods pelo pacote ou confira a pasta indicada acima.")}</span>
               </div>
-            ) : filteredMods.map((mod) => (
-              <label className={`installed-mod-card ${selectedFolders.includes(mod.folderName) ? "selected" : ""}`} key={mod.folderName}>
+            ) : filteredMods.map((mod) => {
+              const isWorkshopMod = "workshopItemId" in mod;
+              const selected = isWorkshopMod
+                ? selectedWorkshopKeys.includes(workshopKey(mod))
+                : selectedFolders.includes(mod.folderName);
+              return (
+              <label className={`installed-mod-card ${selected ? "selected" : ""}`} key={isWorkshopMod ? workshopKey(mod) : mod.folderName}>
                 <input
                   type="checkbox"
-                  checked={selectedFolders.includes(mod.folderName)}
-                  onChange={() => toggleModSelection(mod.folderName)}
+                  checked={selected}
+                  onChange={() => isWorkshopMod ? toggleWorkshopModSelection(mod) : toggleModSelection(mod.folderName)}
                   disabled={busy || appUpdating || previewMode}
                   aria-label={t("Selecionar {name}", { name: mod.name })}
                 />
                 <InstalledModThumbnail mod={mod} previewMode={previewMode} />
                 <span className="installed-mod-copy">
                   <strong title={mod.name}>{mod.name}</strong>
-                  <small title={`${mod.id} · ${mod.folderName}`}>{mod.id} · {mod.folderName}{mod.version ? ` · v${mod.version}` : ""}</small>
+                  <small title={`${mod.id} · ${mod.folderName}`}>{mod.id} · {mod.folderName}{mod.version ? ` · v${mod.version}` : ""}{isWorkshopMod ? ` · #${mod.workshopItemId}` : ""}</small>
                   <span className="installed-mod-meta">
                     <span className="build-list">
                       {mod.supportedBuilds.length ? mod.supportedBuilds.map((build) => `B${build}`).join(" · ") : t("Não indicado")}
                     </span>
-                    <span className={`package-badge ${snapshot?.packageKnown ? mod.inLastPackage ? "in-package" : "outside-package" : "unknown-package"}`}>
-                      {snapshot?.packageKnown ? mod.inLastPackage ? t("No pacote") : t("Fora do pacote") : t("Sem sincronização")}
-                    </span>
+                    {isWorkshopMod
+                      ? <span className="package-badge workshop-badge">{t("Workshop")}</span>
+                      : <span className={`package-badge ${snapshot?.packageKnown ? mod.inLastPackage ? "in-package" : "outside-package" : "unknown-package"}`}>
+                          {snapshot?.packageKnown ? mod.inLastPackage ? t("No pacote") : t("Fora do pacote") : t("Sem sincronização")}
+                        </span>}
                   </span>
                 </span>
               </label>
-            ))}
+              );
+            })}
           </div>
 
         </div>
@@ -2550,7 +2910,7 @@ function ModsLibrary({
               <select
                 value={selectedPresetName}
                 onChange={(event) => setSelectedPresetName(event.target.value)}
-                disabled={!presets.length || loading || busy || appUpdating}
+                disabled={!presets.length || loadingCurrentSource || busy || appUpdating}
                 aria-label={t("Preset do jogo")}
               >
                 <option value="">
@@ -2582,11 +2942,18 @@ function ModsLibrary({
 
           <div className="mods-controls">
             <span className="mods-result-count">
-              {t("{count} selecionados", { count: selectedFolders.length })}
+              {t("{count} selecionados", { count: selectedCount })}
             </span>
-            <button className="remove-selected-button" type="button" onClick={() => setPendingRemoval(selectedMods)} disabled={!selectedMods.length || gameRunning || busy || appUpdating || previewMode}>
-              <TrashIcon /> {t("Remover selecionados")}
-            </button>
+            {modsSource === "local" ? (
+              <button className="remove-selected-button" type="button" onClick={() => setPendingRemoval(selectedMods)} disabled={!selectedMods.length || gameRunning || busy || appUpdating || previewMode}>
+                <TrashIcon /> {t("Remover selecionados")}
+              </button>
+            ) : (
+              <button className="import-workshop-button" type="button" onClick={() => void prepareWorkshopImport()} disabled={!selectedWorkshopMods.length || gameRunning || busy || appUpdating || previewMode || preparingWorkshopImport} aria-busy={preparingWorkshopImport || operation === "workshop"}>
+                {preparingWorkshopImport || operation === "workshop" ? <span className="button-spinner small" aria-hidden="true" /> : <Package aria-hidden="true" />}
+                {t(preparingWorkshopImport ? "Preparando cópia…" : operation === "workshop" ? "Copiando mods…" : "Instalar localmente")}
+              </button>
+            )}
           </div>
 
           <div className="mods-package-row">
@@ -2645,11 +3012,11 @@ function ModsLibrary({
                   <span>{t("{completed} de {total} mods {action}", {
                     completed: progress.completed,
                     total: progress.total,
-                    action: t(progress.stage === "removing" ? "removidos" : "atualizados"),
+                    action: t(progress.stage === "removing" ? "removidos" : operation === "workshop" ? "instalados" : "atualizados"),
                   })}</span>
                 ) : (
                   <>
-                    <span>{formatFileSize(progress.completed, language)} {t(progress.stage === "extracting" ? "extraídos" : "baixados")}</span>
+                    <span>{formatFileSize(progress.completed, language)} {t(progress.stage === "extracting" ? "extraídos" : progress.stage === "copying" ? "copiados" : "baixados")}</span>
                     <span>{progress.total > 0 ? formatFileSize(progress.total, language) : ""}</span>
                   </>
                 )}
@@ -2661,10 +3028,46 @@ function ModsLibrary({
       </div>
 
       <p className="mods-footnote">
-        {t(gameRunning
-          ? "O Project Zomboid está aberto. Feche-o ou encerre-o à força antes de atualizar, remover mods ou ativar um preset."
-          : "Feche o jogo antes de atualizar, remover mods ou ativar um preset. Os presets salvos no jogo não serão alterados.")}
+        {t(modsSource === "workshop"
+          ? gameRunning
+            ? "O Project Zomboid está aberto. Feche-o antes de copiar mods do Workshop."
+            : "Os mods são copiados para a pasta local; a versão do Workshop é mantida."
+          : gameRunning
+            ? "O Project Zomboid está aberto. Feche-o ou encerre-o à força antes de atualizar, remover mods ou ativar um preset."
+            : "Feche o jogo antes de atualizar, remover mods ou ativar um preset. Os presets salvos no jogo não serão alterados.")}
       </p>
+
+      {pendingWorkshopImport && (
+        <div className="modal-backdrop">
+          <section className="remove-mods-modal workshop-import-modal" role="dialog" aria-modal="true" aria-labelledby="workshop-import-title">
+            <button className="modal-close" type="button" onClick={() => setPendingWorkshopImport(null)} aria-label={t("Fechar")} disabled={busy || appUpdating}><CloseIcon /></button>
+            <span className="mods-eyebrow">{t("CÓPIA LOCAL")}</span>
+            <h2 id="workshop-import-title">{t("Instalar mods localmente?")}</h2>
+            <p>{t("Os mods selecionados serão copiados para a pasta local. A instalação do Workshop será mantida.")}</p>
+            <ul className="removal-list workshop-import-list">
+              {pendingWorkshopImport.plan.entries.slice(0, 12).map((entry) => (
+                <li key={`${entry.workshopItemId}:${entry.folderName}`}>
+                  {entry.name}{entry.isDependency ? ` — ${t("dependência")}` : ""}
+                  {pendingWorkshopImport.plan.replacementFolders.some((folder) => folder.toLocaleLowerCase() === entry.folderName.toLocaleLowerCase()) ? ` — ${t("substituir cópia local")}` : ""}
+                </li>
+              ))}
+              {pendingWorkshopImport.plan.entries.length > 12 && <li>{t("e mais {count} mods", { count: pendingWorkshopImport.plan.entries.length - 12 })}</li>}
+            </ul>
+            {pendingWorkshopImport.plan.replacementFolders.length > 0 && (
+              <p className="workshop-import-warning">{t("Há {count} cópias locais com o mesmo nome. A confirmação vai substituí-las.", { count: pendingWorkshopImport.plan.replacementFolders.length })}</p>
+            )}
+            {pendingWorkshopImport.plan.unresolvedDependencies.length > 0 && (
+              <p className="workshop-import-warning">{t("Dependências não encontradas ou ambíguas no Workshop ou na pasta local: {ids}", { ids: pendingWorkshopImport.plan.unresolvedDependencies.join(", ") })}</p>
+            )}
+            <div className="modal-actions">
+              <button className="folder-button" type="button" onClick={() => setPendingWorkshopImport(null)} disabled={busy || appUpdating}>{t("Voltar")}</button>
+              <button className="workshop-import-confirm" type="button" onClick={() => void confirmWorkshopImport()} disabled={gameRunning || busy || appUpdating || previewMode}>
+                {pendingWorkshopImport.plan.replacementFolders.length ? t("Confirmar substituição e instalar") : t("Instalar localmente")}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
 
       {pendingRemoval && (
         <div className="modal-backdrop">
@@ -2690,7 +3093,7 @@ function ModsLibrary({
   );
 }
 
-function InstalledModThumbnail({ mod, previewMode }: { mod: InstalledMod; previewMode: boolean }) {
+function InstalledModThumbnail({ mod, previewMode }: { mod: InstalledMod | WorkshopMod; previewMode: boolean }) {
   const [thumbnail, setThumbnail] = useState<string | null>(null);
   const [visible, setVisible] = useState(false);
   const ref = useRef<HTMLSpanElement>(null);
@@ -2710,11 +3113,17 @@ function InstalledModThumbnail({ mod, previewMode }: { mod: InstalledMod; previe
   useEffect(() => {
     if (!visible || !mod.hasThumbnail || previewMode) return;
     let disposed = false;
-    invoke<string | null>("get_installed_mod_thumbnail", { folderName: mod.folderName })
+    const thumbnail = "workshopItemId" in mod
+      ? invoke<string | null>("get_workshop_mod_thumbnail", {
+          workshopItemId: mod.workshopItemId,
+          folderName: mod.folderName,
+        })
+      : invoke<string | null>("get_installed_mod_thumbnail", { folderName: mod.folderName });
+    thumbnail
       .then((value) => { if (!disposed) setThumbnail(value); })
       .catch(() => undefined);
     return () => { disposed = true; };
-  }, [mod.folderName, mod.hasThumbnail, previewMode, visible]);
+  }, [mod, previewMode, visible]);
 
   return (
     <span className="installed-mod-thumbnail" ref={ref} aria-hidden="true">

@@ -36,7 +36,10 @@ const MODS_DRIVE_FOLDER_URL: &str =
     "https://drive.google.com/drive/folders/1pAIjDbIxr7i2kjouTanhicFdZmQ6DqIC";
 const MAX_REMOTE_MANIFEST_SIZE: u64 = 4 * 1024 * 1024;
 const MAX_DRIVE_LIST_RESPONSE_SIZE: u64 = 8 * 1024 * 1024;
+const MAX_GITHUB_RELEASES_RESPONSE_SIZE: u64 = 4 * 1024 * 1024;
 const MAX_REMOTE_DRIVE_FILES: usize = 10_000;
+const GITHUB_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/Maeiro/project-zomboid-launcher/releases?per_page=10";
 const ZIP_PASSWORD: &[u8] = b"maeiro";
 #[cfg(test)]
 const EXPECTED_ARCHIVE_SIZE: u64 = 5_240_055_030;
@@ -100,6 +103,25 @@ struct LauncherStatus {
     install_dir: String,
     installed: bool,
     busy: bool,
+}
+
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    name: Option<String>,
+    published_at: Option<String>,
+    body: Option<String>,
+    draft: bool,
+    prerelease: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LauncherReleaseNote {
+    version: String,
+    title: String,
+    published_at: Option<String>,
+    body: String,
 }
 
 #[derive(Serialize)]
@@ -211,6 +233,65 @@ struct InstalledModsSnapshot {
     package_known: bool,
     presets: Vec<SavedModPreset>,
     preset_error: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkshopModSelection {
+    workshop_item_id: String,
+    folder_name: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkshopMod {
+    workshop_item_id: String,
+    folder_name: String,
+    id: String,
+    available_mod_ids: Vec<String>,
+    name: String,
+    version: Option<String>,
+    supported_builds: Vec<String>,
+    required_mod_ids: Vec<String>,
+    has_thumbnail: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkshopModImportEntry {
+    workshop_item_id: String,
+    folder_name: String,
+    id: String,
+    name: String,
+    is_dependency: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkshopModImportPlan {
+    entries: Vec<WorkshopModImportEntry>,
+    replacement_folders: Vec<String>,
+    unresolved_dependencies: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkshopModImportResult {
+    entries: Vec<WorkshopModImportEntry>,
+    unresolved_dependencies: Vec<String>,
+}
+
+#[derive(Clone)]
+struct WorkshopModSource {
+    item: WorkshopMod,
+    path: PathBuf,
+    dependency: bool,
+}
+
+struct ResolvedWorkshopModImport {
+    sources: Vec<WorkshopModSource>,
+    replacement_folders: Vec<String>,
+    unresolved_dependencies: Vec<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -577,6 +658,46 @@ fn set_launcher_language(
 }
 
 #[tauri::command]
+async fn get_launcher_release_notes() -> Result<Vec<LauncherReleaseNote>, String> {
+    let client = Client::builder()
+        .user_agent("ProjectZomboidLauncher/1.0")
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|_| "Não foi possível iniciar a conexão com o GitHub.".to_string())?;
+    let response = client
+        .get(GITHUB_RELEASES_API_URL)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|_| "Não foi possível conectar ao GitHub. Verifique sua conexão.".to_string())?;
+    if !response.status().is_success() {
+        return Err("Não foi possível carregar os patch notes do GitHub agora.".into());
+    }
+
+    let bytes = read_limited_response(
+        response,
+        MAX_GITHUB_RELEASES_RESPONSE_SIZE,
+        "A resposta de patch notes do GitHub é grande demais.",
+    )
+    .await?;
+    let releases: Vec<GitHubRelease> = serde_json::from_slice(&bytes)
+        .map_err(|_| "O GitHub retornou uma lista de patch notes inválida.".to_string())?;
+
+    Ok(releases
+        .into_iter()
+        .filter(|release| !release.draft && !release.prerelease && !release.tag_name.is_empty())
+        .take(5)
+        .map(|release| LauncherReleaseNote {
+            version: release.tag_name,
+            title: release.name.unwrap_or_default(),
+            published_at: release.published_at,
+            body: release.body.unwrap_or_default(),
+        })
+        .collect())
+}
+
+#[tauri::command]
 fn set_mod_activation_options(
     app: AppHandle,
     auto_activate_package_mods: bool,
@@ -731,6 +852,79 @@ async fn get_installed_mods(app: AppHandle) -> Result<InstalledModsSnapshot, Str
     tokio::task::spawn_blocking(move || installed_mods_snapshot(&app))
         .await
         .map_err(|_| "Não foi possível carregar a lista de mods.".to_string())?
+}
+
+#[tauri::command]
+async fn get_workshop_mods(app: AppHandle) -> Result<Vec<WorkshopMod>, String> {
+    tokio::task::spawn_blocking(move || {
+        workshop_mod_sources(&app)
+            .map(|sources| sources.into_iter().map(|source| source.item).collect())
+    })
+    .await
+    .map_err(|_| "Não foi possível carregar os mods do Workshop.".to_string())?
+}
+
+#[tauri::command]
+async fn get_workshop_mod_thumbnail(
+    app: AppHandle,
+    workshop_item_id: String,
+    folder_name: String,
+) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let source = workshop_mod_source_for_selection(
+            &app,
+            &WorkshopModSelection {
+                workshop_item_id,
+                folder_name,
+            },
+        )?;
+        workshop_thumbnail_data(&source.path)
+    })
+    .await
+    .map_err(|_| "Não foi possível carregar a miniatura do mod.".to_string())?
+}
+
+#[tauri::command]
+async fn prepare_workshop_mod_import(
+    app: AppHandle,
+    selections: Vec<WorkshopModSelection>,
+) -> Result<WorkshopModImportPlan, String> {
+    tokio::task::spawn_blocking(move || {
+        let import = resolve_workshop_mod_import(&app, selections)?;
+        Ok(WorkshopModImportPlan {
+            entries: workshop_import_entries(&import.sources),
+            replacement_folders: import.replacement_folders,
+            unresolved_dependencies: import.unresolved_dependencies,
+        })
+    })
+    .await
+    .map_err(|_| "Não foi possível preparar a cópia dos mods.".to_string())?
+}
+
+#[tauri::command]
+async fn install_workshop_mods(
+    app: AppHandle,
+    selections: Vec<WorkshopModSelection>,
+    replace_folders: Vec<String>,
+    control: State<'_, InstallControl>,
+) -> Result<WorkshopModImportResult, String> {
+    if !running_game_processes(&selected_install_dir(&app)?)?.is_empty() {
+        return Err("Feche o Project Zomboid antes de atualizar ou remover mods.".into());
+    }
+    if control.busy.swap(true, Ordering::AcqRel) {
+        return Err("Aguarde a operação atual terminar.".into());
+    }
+    control.cancelled.store(false, Ordering::Release);
+    emit_progress(&app, "copying", 0, 0);
+
+    let cancelled = control.cancelled.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        install_workshop_mods_inner(app.clone(), selections, replace_folders, cancelled)
+    })
+    .await
+    .map_err(|_| "A cópia dos mods foi interrompida inesperadamente.".to_string());
+    control.busy.store(false, Ordering::Release);
+    result?
 }
 
 #[tauri::command]
@@ -1559,26 +1753,95 @@ fn steam_install_dir() -> Result<PathBuf, String> {
 #[cfg(windows)]
 fn steam_game_install_dir() -> Option<PathBuf> {
     let steam_root = steam_install_dir().ok()?;
+    let install_dir_regex = Regex::new(r#"(?m)^\s*"installdir"\s+"([^"]+)""#).ok()?;
+    steam_library_roots(&steam_root)
+        .into_iter()
+        .find_map(|library| {
+            let manifest = library.join("steamapps").join("appmanifest_108600.acf");
+            let manifest_text = fs::read_to_string(manifest).ok()?;
+            let install_dir = install_dir_regex.captures(&manifest_text)?.get(1)?.as_str();
+            let path = library.join("steamapps").join("common").join(install_dir);
+            is_game_install(&path).then_some(path)
+        })
+}
+
+#[cfg(windows)]
+fn steam_library_roots(steam_root: &Path) -> Vec<PathBuf> {
     let library_file = steam_root.join("steamapps").join("libraryfolders.vdf");
     let library_text = fs::read_to_string(library_file).unwrap_or_default();
-    let path_regex = Regex::new(r#"(?m)^\s*"path"\s+"((?:\\.|[^"])*)""#).ok()?;
-    let mut libraries = vec![steam_root];
-    libraries.extend(path_regex.captures_iter(&library_text).filter_map(|capture| {
-        capture
-            .get(1)
-            .map(|path| PathBuf::from(decode_vdf_string(path.as_str())))
-    }));
+    let path_regex = Regex::new(r#"(?m)^\s*"path"\s+"((?:\\.|[^"])*)""#);
+    let mut libraries = vec![steam_root.to_path_buf()];
+    if let Ok(path_regex) = path_regex {
+        libraries.extend(
+            path_regex
+                .captures_iter(&library_text)
+                .filter_map(|capture| {
+                    capture
+                        .get(1)
+                        .map(|path| PathBuf::from(decode_vdf_string(path.as_str())))
+                }),
+        );
+    }
 
-    let install_dir_regex = Regex::new(r#"(?m)^\s*"installdir"\s+"([^"]+)""#).ok()?;
-    libraries.into_iter().find_map(|library| {
-        let manifest = library.join("steamapps").join("appmanifest_108600.acf");
-        let manifest_text = fs::read_to_string(manifest).ok()?;
-        let install_dir = install_dir_regex
-            .captures(&manifest_text)?
-            .get(1)?
-            .as_str();
-        let path = library.join("steamapps").join("common").join(install_dir);
-        is_game_install(&path).then_some(path)
+    let mut seen = HashSet::new();
+    libraries
+        .into_iter()
+        .filter_map(|path| {
+            let canonical = fs::canonicalize(path).ok()?;
+            let key = canonical.to_string_lossy().to_ascii_lowercase();
+            seen.insert(key).then_some(canonical)
+        })
+        .collect()
+}
+
+fn workshop_library_roots(app: &AppHandle) -> Result<Vec<PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        let mut roots = Vec::new();
+        if let Ok(steam_root) = steam_install_dir() {
+            roots.extend(steam_library_roots(&steam_root));
+        }
+        if let Some(game_dir) = read_settings(app)?.steam_install_dir.map(PathBuf::from) {
+            if let Some(library_root) = steam_library_root_from_game_dir(&game_dir) {
+                if library_root.is_dir() {
+                    roots.push(
+                        fs::canonicalize(library_root).map_err(|_| {
+                            "Não foi possível acessar a biblioteca Steam.".to_string()
+                        })?,
+                    );
+                }
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let roots = roots
+            .into_iter()
+            .filter(|root| root.is_dir())
+            .filter(|root| seen.insert(root.to_string_lossy().to_ascii_lowercase()))
+            .collect::<Vec<_>>();
+        if roots.is_empty() {
+            return Err("Não foi possível localizar a instalação da Steam.".into());
+        }
+        Ok(roots)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("A lista do Workshop está disponível apenas no Windows.".into())
+    }
+}
+
+#[cfg(windows)]
+fn steam_library_root_from_game_dir(game_dir: &Path) -> Option<PathBuf> {
+    game_dir.ancestors().find_map(|ancestor| {
+        let common = ancestor.file_name()?.to_str()?;
+        let steamapps = ancestor.parent()?.file_name()?.to_str()?;
+        if common.eq_ignore_ascii_case("common") && steamapps.eq_ignore_ascii_case("steamapps") {
+            ancestor.parent()?.parent().map(Path::to_path_buf)
+        } else {
+            None
+        }
     })
 }
 
@@ -3346,7 +3609,7 @@ fn scan_installed_mods(mods_dir: &Path) -> Result<Vec<(ModInstallSummary, bool)>
         if !is_safe_mod_folder_name(&folder_name) {
             continue;
         }
-        if let Ok(Some((summary, thumbnail))) = read_installed_mod_info(&root, &entry.path()) {
+        if let Ok(Some((summary, thumbnail, _))) = read_installed_mod_info(&root, &entry.path()) {
             mods.push((summary, thumbnail.is_some()));
         }
     }
@@ -3364,7 +3627,7 @@ fn scan_installed_mods(mods_dir: &Path) -> Result<Vec<(ModInstallSummary, bool)>
 fn read_installed_mod_info(
     mods_root: &Path,
     mod_dir: &Path,
-) -> Result<Option<(ModInstallSummary, Option<PathBuf>)>, String> {
+) -> Result<Option<(ModInstallSummary, Option<PathBuf>, Vec<String>)>, String> {
     let mod_dir = fs::canonicalize(mod_dir)
         .map_err(|_| "Não foi possível acessar uma pasta de mod.".to_string())?;
     if !mod_dir.starts_with(mods_root) || !mod_dir.is_dir() {
@@ -3397,6 +3660,7 @@ fn read_installed_mod_info(
 
     let mut chosen: Option<(ModInfoLocation, ModInfoFields)> = None;
     let mut supported_builds = BTreeSet::new();
+    let mut available_mod_ids = BTreeSet::new();
     for candidate in candidates {
         if !candidate.is_file() {
             continue;
@@ -3427,6 +3691,9 @@ fn read_installed_mod_info(
             supported_builds.insert(build);
         }
         let fields = parse_mod_info_fields(&contents);
+        if let Some(id) = &fields.id {
+            available_mod_ids.insert(id.clone());
+        }
         if chosen
             .as_ref()
             .is_none_or(|(current, _)| prefers_mod_info(&location, current))
@@ -3440,16 +3707,17 @@ fn read_installed_mod_info(
     };
     let thumbnail = find_mod_thumbnail(&mod_dir, &fields);
     let id = fields.id.unwrap_or_else(|| folder_name.clone());
+    available_mod_ids.insert(id.clone());
     let summary = ModInstallSummary {
         folder_name,
         id: id.clone(),
         name: fields.name.unwrap_or_else(|| id.clone()),
         version: fields.version,
         supported_builds: supported_builds.into_iter().collect(),
-        available_mod_ids: vec![id.clone()],
+        available_mod_ids: available_mod_ids.into_iter().collect(),
         active_mod_ids: vec![id],
     };
-    Ok(Some((summary, thumbnail)))
+    Ok(Some((summary, thumbnail, fields.require)))
 }
 
 fn find_mod_thumbnail(root: &Path, fields: &ModInfoFields) -> Option<PathBuf> {
@@ -3506,17 +3774,227 @@ fn installed_mod_thumbnail(app: &AppHandle, folder_name: &str) -> Result<Option<
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err("A pasta do mod não é válida.".into());
     }
-    let Some((_, Some(thumbnail))) = read_installed_mod_info(&mods_root, &mod_dir)? else {
+    let Some((_, Some(thumbnail), _)) = read_installed_mod_info(&mods_root, &mod_dir)? else {
         return Ok(None);
     };
-    let size = fs::metadata(&thumbnail)
-        .map_err(|_| "Não foi possível ler a miniatura do mod.".to_string())?
-        .len();
-    if size > 3 * 1024 * 1024 {
+    thumbnail_data(&thumbnail)
+}
+
+fn workshop_mod_sources(app: &AppHandle) -> Result<Vec<WorkshopModSource>, String> {
+    let mut sources = Vec::new();
+    let mut seen = HashSet::new();
+
+    for library in workshop_library_roots(app)? {
+        let content_dir = library
+            .join("steamapps")
+            .join("workshop")
+            .join("content")
+            .join("108600");
+        let Ok(content_root) = fs::canonicalize(&content_dir) else {
+            continue;
+        };
+        let Ok(items) = fs::read_dir(&content_root) else {
+            continue;
+        };
+
+        for item_entry in items.flatten() {
+            let workshop_item_id = item_entry.file_name().to_string_lossy().into_owned();
+            if !is_safe_workshop_item_id(&workshop_item_id) {
+                continue;
+            }
+            let item_path = item_entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&item_path) else {
+                continue;
+            };
+            if is_reparse_point(&metadata) || !metadata.is_dir() {
+                continue;
+            }
+            let Ok(item_root) = fs::canonicalize(&item_path) else {
+                continue;
+            };
+            if !item_root.starts_with(&content_root) {
+                continue;
+            }
+
+            for mods_path in [
+                item_root.join("mods"),
+                item_root.join("Contents").join("mods"),
+            ] {
+                let Ok(mods_root) = fs::canonicalize(&mods_path) else {
+                    continue;
+                };
+                if !mods_root.starts_with(&item_root) || !mods_root.is_dir() {
+                    continue;
+                }
+                let Ok(mod_entries) = fs::read_dir(&mods_root) else {
+                    continue;
+                };
+
+                for mod_entry in mod_entries.flatten() {
+                    let folder_name = mod_entry.file_name().to_string_lossy().into_owned();
+                    if !is_safe_mod_folder_name(&folder_name) {
+                        continue;
+                    }
+                    let mod_path = mod_entry.path();
+                    let Ok(metadata) = fs::symlink_metadata(&mod_path) else {
+                        continue;
+                    };
+                    if is_reparse_point(&metadata) || !metadata.is_dir() {
+                        continue;
+                    }
+                    let Ok(Some((summary, thumbnail, required_mod_ids))) =
+                        read_installed_mod_info(&mods_root, &mod_path)
+                    else {
+                        continue;
+                    };
+                    let Ok(canonical_mod_path) = fs::canonicalize(&mod_path) else {
+                        continue;
+                    };
+                    if !canonical_mod_path.starts_with(&mods_root) {
+                        continue;
+                    }
+                    let key = format!(
+                        "{}:{}",
+                        workshop_item_id.to_ascii_lowercase(),
+                        summary.folder_name.to_ascii_lowercase()
+                    );
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    sources.push(WorkshopModSource {
+                        item: WorkshopMod {
+                            workshop_item_id: workshop_item_id.clone(),
+                            folder_name: summary.folder_name,
+                            id: summary.id,
+                            available_mod_ids: summary.available_mod_ids,
+                            name: summary.name,
+                            version: summary.version,
+                            supported_builds: summary.supported_builds,
+                            required_mod_ids: required_mod_ids.clone(),
+                            has_thumbnail: thumbnail.is_some(),
+                        },
+                        path: canonical_mod_path,
+                        dependency: false,
+                    });
+                }
+            }
+        }
+    }
+
+    sources.sort_by(|left, right| {
+        left.item
+            .name
+            .to_lowercase()
+            .cmp(&right.item.name.to_lowercase())
+            .then_with(|| left.item.workshop_item_id.cmp(&right.item.workshop_item_id))
+            .then_with(|| left.item.folder_name.cmp(&right.item.folder_name))
+    });
+    Ok(sources)
+}
+
+fn is_safe_workshop_item_id(value: &str) -> bool {
+    value.parse::<u64>().is_ok_and(|id| id > 0)
+}
+
+fn workshop_mod_source_for_selection(
+    app: &AppHandle,
+    selection: &WorkshopModSelection,
+) -> Result<WorkshopModSource, String> {
+    if !is_safe_workshop_item_id(&selection.workshop_item_id)
+        || !is_safe_mod_folder_name(&selection.folder_name)
+    {
+        return Err("A seleção contém um mod do Workshop inválido.".into());
+    }
+
+    for library in workshop_library_roots(app)? {
+        let content_root = library
+            .join("steamapps")
+            .join("workshop")
+            .join("content")
+            .join("108600");
+        let item_path = content_root.join(&selection.workshop_item_id);
+        let Ok(item_metadata) = fs::symlink_metadata(&item_path) else {
+            continue;
+        };
+        if is_reparse_point(&item_metadata) || !item_metadata.is_dir() {
+            continue;
+        }
+        let item_root = fs::canonicalize(&item_path)
+            .map_err(|_| "Não foi possível acessar o mod do Workshop.".to_string())?;
+        let content_root = fs::canonicalize(content_root)
+            .map_err(|_| "Não foi possível acessar a pasta do Workshop.".to_string())?;
+        if !item_root.starts_with(&content_root) {
+            continue;
+        }
+
+        for mods_path in [
+            item_root.join("mods"),
+            item_root.join("Contents").join("mods"),
+        ] {
+            let Ok(mods_root) = fs::canonicalize(&mods_path) else {
+                continue;
+            };
+            if !mods_root.starts_with(&item_root) || !mods_root.is_dir() {
+                continue;
+            }
+            let mod_path = mods_root.join(&selection.folder_name);
+            let Ok(mod_metadata) = fs::symlink_metadata(&mod_path) else {
+                continue;
+            };
+            if is_reparse_point(&mod_metadata) || !mod_metadata.is_dir() {
+                continue;
+            }
+            let Some((summary, thumbnail, required_mod_ids)) =
+                read_installed_mod_info(&mods_root, &mod_path)?
+            else {
+                continue;
+            };
+            if !summary
+                .folder_name
+                .eq_ignore_ascii_case(&selection.folder_name)
+            {
+                continue;
+            }
+            return Ok(WorkshopModSource {
+                item: WorkshopMod {
+                    workshop_item_id: selection.workshop_item_id.clone(),
+                    folder_name: summary.folder_name,
+                    id: summary.id,
+                    available_mod_ids: summary.available_mod_ids,
+                    name: summary.name,
+                    version: summary.version,
+                    supported_builds: summary.supported_builds,
+                    required_mod_ids: required_mod_ids.clone(),
+                    has_thumbnail: thumbnail.is_some(),
+                },
+                path: fs::canonicalize(&mod_path)
+                    .map_err(|_| "Não foi possível acessar o mod do Workshop.".to_string())?,
+                dependency: false,
+            });
+        }
+    }
+
+    Err("O mod selecionado não está mais disponível no Workshop. Atualize a lista.".into())
+}
+
+fn workshop_thumbnail_data(mod_path: &Path) -> Result<Option<String>, String> {
+    let mods_root = mod_path
+        .parent()
+        .ok_or_else(|| "Não foi possível acessar o mod do Workshop.".to_string())?;
+    let Some((_, Some(thumbnail), _)) = read_installed_mod_info(mods_root, mod_path)? else {
+        return Ok(None);
+    };
+    thumbnail_data(&thumbnail)
+}
+
+fn thumbnail_data(thumbnail: &Path) -> Result<Option<String>, String> {
+    let metadata = fs::metadata(thumbnail)
+        .map_err(|_| "Não foi possível ler a miniatura do mod.".to_string())?;
+    if !metadata.is_file() || metadata.len() > 3 * 1024 * 1024 {
         return Ok(None);
     }
     let bytes =
-        fs::read(&thumbnail).map_err(|_| "Não foi possível ler a miniatura do mod.".to_string())?;
+        fs::read(thumbnail).map_err(|_| "Não foi possível ler a miniatura do mod.".to_string())?;
     let mime = match thumbnail
         .extension()
         .and_then(|extension| extension.to_str())
@@ -3531,6 +4009,438 @@ fn installed_mod_thumbnail(app: &AppHandle, folder_name: &str) -> Result<Option<
         "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
     )))
+}
+
+fn resolve_workshop_mod_import(
+    app: &AppHandle,
+    selections: Vec<WorkshopModSelection>,
+) -> Result<ResolvedWorkshopModImport, String> {
+    if selections.is_empty() {
+        return Err("Selecione pelo menos um mod do Workshop.".into());
+    }
+    let catalog = workshop_mod_sources(app)?;
+    let mut by_selection = HashMap::new();
+    let mut by_mod_id: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, source) in catalog.iter().enumerate() {
+        by_selection.insert(
+            format!(
+                "{}:{}",
+                source.item.workshop_item_id.to_ascii_lowercase(),
+                source.item.folder_name.to_ascii_lowercase()
+            ),
+            index,
+        );
+        for mod_id in &source.item.available_mod_ids {
+            let candidates = by_mod_id.entry(mod_id.to_ascii_lowercase()).or_default();
+            if !candidates.contains(&index) {
+                candidates.push(index);
+            }
+        }
+    }
+
+    let mods_dir = user_mods_dir(app)?;
+    let local_mods = scan_installed_mods(&mods_dir)?;
+    let local_mod_ids = local_mods
+        .iter()
+        .flat_map(|(summary, _)| summary.available_mod_ids.iter().cloned())
+        .chain(local_mods.iter().map(|(summary, _)| summary.id.clone()))
+        .map(|id| id.to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+
+    let mut sources = Vec::new();
+    let mut included = HashMap::new();
+    let mut requirement_queue = Vec::new();
+    for selection in selections {
+        if !is_safe_workshop_item_id(&selection.workshop_item_id)
+            || !is_safe_mod_folder_name(&selection.folder_name)
+        {
+            return Err("A seleção contém um mod do Workshop inválido.".into());
+        }
+        let key = format!(
+            "{}:{}",
+            selection.workshop_item_id.to_ascii_lowercase(),
+            selection.folder_name.to_ascii_lowercase()
+        );
+        let Some(index) = by_selection.get(&key).copied() else {
+            return Err("Um mod selecionado não está mais disponível. Atualize a lista.".into());
+        };
+        if included.contains_key(&key) {
+            continue;
+        }
+        let mut source = catalog[index].clone();
+        source.dependency = false;
+        for required in &source.item.required_mod_ids {
+            requirement_queue.push((required.clone(), source.item.workshop_item_id.clone()));
+        }
+        included.insert(key, sources.len());
+        sources.push(source);
+    }
+
+    let mut visited_dependencies = HashSet::new();
+    let mut unresolved_dependencies = Vec::new();
+    let mut cursor = 0;
+    while cursor < requirement_queue.len() {
+        let (required_id, parent_item_id) = requirement_queue[cursor].clone();
+        cursor += 1;
+        let id_key = required_id.to_ascii_lowercase();
+        if local_mod_ids.contains(&id_key) || !visited_dependencies.insert(id_key.clone()) {
+            continue;
+        }
+        let Some(candidates) = by_mod_id.get(&id_key) else {
+            unresolved_dependencies.push(required_id);
+            continue;
+        };
+        let same_item = candidates
+            .iter()
+            .copied()
+            .filter(|index| catalog[*index].item.workshop_item_id == parent_item_id)
+            .collect::<Vec<_>>();
+        let candidate = if same_item.len() == 1 {
+            Some(same_item[0])
+        } else if candidates.len() == 1 {
+            Some(candidates[0])
+        } else {
+            None
+        };
+        let Some(index) = candidate else {
+            unresolved_dependencies.push(required_id);
+            continue;
+        };
+        let source = catalog[index].clone();
+        let key = format!(
+            "{}:{}",
+            source.item.workshop_item_id.to_ascii_lowercase(),
+            source.item.folder_name.to_ascii_lowercase()
+        );
+        if !included.contains_key(&key) {
+            for required in &source.item.required_mod_ids {
+                requirement_queue.push((required.clone(), source.item.workshop_item_id.clone()));
+            }
+            let mut source = source;
+            source.dependency = true;
+            included.insert(key, sources.len());
+            sources.push(source);
+        }
+    }
+
+    unresolved_dependencies.sort_by_key(|id| id.to_ascii_lowercase());
+    unresolved_dependencies.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    let mut folder_owners = HashMap::new();
+    for source in &sources {
+        if let Some(owner) = folder_owners.insert(
+            source.item.folder_name.to_ascii_lowercase(),
+            source.item.workshop_item_id.clone(),
+        ) && owner != source.item.workshop_item_id
+        {
+            return Err(
+                "A seleção contém mods diferentes com o mesmo nome de pasta. Selecione apenas um deles."
+                    .into(),
+            );
+        }
+    }
+    let mut replacement_folders = Vec::new();
+    if mods_dir.exists() {
+        let metadata = fs::symlink_metadata(&mods_dir)
+            .map_err(|_| "A pasta local de mods não é válida.".to_string())?;
+        if is_reparse_point(&metadata) || !metadata.is_dir() {
+            return Err("A pasta local de mods não é válida.".into());
+        }
+        let mods_root = fs::canonicalize(&mods_dir)
+            .map_err(|_| "Não foi possível acessar a pasta local de mods.".to_string())?;
+        for source in &sources {
+            let destination = mods_root.join(&source.item.folder_name);
+            match fs::symlink_metadata(&destination) {
+                Ok(metadata) if is_reparse_point(&metadata) || !metadata.is_dir() => {
+                    return Err("A pasta local de destino de um mod não é válida.".into());
+                }
+                Ok(_) => replacement_folders.push(source.item.folder_name.clone()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err("Não foi possível conferir a pasta local de destino.".into());
+                }
+            }
+        }
+    }
+    replacement_folders.sort_by_key(|folder| folder.to_ascii_lowercase());
+    replacement_folders.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+
+    Ok(ResolvedWorkshopModImport {
+        sources,
+        replacement_folders,
+        unresolved_dependencies,
+    })
+}
+
+fn workshop_import_entries(sources: &[WorkshopModSource]) -> Vec<WorkshopModImportEntry> {
+    sources
+        .iter()
+        .map(|source| WorkshopModImportEntry {
+            workshop_item_id: source.item.workshop_item_id.clone(),
+            folder_name: source.item.folder_name.clone(),
+            id: source.item.id.clone(),
+            name: source.item.name.clone(),
+            is_dependency: source.dependency,
+        })
+        .collect()
+}
+
+fn install_workshop_mods_inner(
+    app: AppHandle,
+    selections: Vec<WorkshopModSelection>,
+    replace_folders: Vec<String>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<WorkshopModImportResult, String> {
+    let mut import = resolve_workshop_mod_import(&app, selections)?;
+    let authorized_replacements = normalized_folder_set(replace_folders)?;
+    let expected_replacements = normalized_folder_set(import.replacement_folders.clone())?;
+    if authorized_replacements != expected_replacements {
+        return Err("A lista de mods mudou. Revise a cópia antes de continuar.".into());
+    }
+
+    let mods_dir = user_mods_dir(&app)?;
+    ensure_directory(&mods_dir, "Não foi possível acessar a pasta de mods.")?;
+    let mut total_size = 0u64;
+    for source in &import.sources {
+        total_size = total_size
+            .checked_add(workshop_mod_directory_size(&source.path, &source.path)?)
+            .ok_or_else(|| "O tamanho dos mods excede o limite suportado.".to_string())?;
+    }
+    let free_space = available_space(&mods_dir)
+        .map_err(|_| "Não foi possível verificar o espaço livre na pasta de mods.".to_string())?;
+    if total_size > 0 && free_space < total_size.saturating_add(MODS_DISK_MARGIN) {
+        return Err("Não há espaço livre suficiente para copiar os mods selecionados.".into());
+    }
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staging = mods_dir.join(format!(
+        ".pz-launcher-workshop-staging-{}-{timestamp}",
+        std::process::id()
+    ));
+    let backup = mods_dir.join(format!(
+        ".pz-launcher-workshop-recovery-{}-{timestamp}",
+        std::process::id()
+    ));
+    fs::create_dir(&staging)
+        .map_err(|_| "Não foi possível preparar a cópia dos mods do Workshop.".to_string())?;
+
+    let copy_result = (|| {
+        let mut completed = 0u64;
+        let mut last_update = Instant::now();
+        emit_progress(&app, "copying", 0, total_size);
+        for source in &import.sources {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Cópia dos mods cancelada.".to_string());
+            }
+            copy_workshop_mod_directory(
+                &source.path,
+                &source.path,
+                &staging.join(&source.item.folder_name),
+                &cancelled,
+                &mut completed,
+                total_size,
+                &mut |completed, total| {
+                    if last_update.elapsed() >= Duration::from_millis(100) || completed == total {
+                        emit_progress(&app, "copying", completed, total);
+                        last_update = Instant::now();
+                    }
+                },
+            )?;
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Cópia dos mods cancelada.".into());
+        }
+
+        let replacement_folders = normalized_folder_set(import.replacement_folders.clone())?;
+        let current = current_workshop_replacements(&mods_dir, &import.sources)?;
+        if replacement_folders != current {
+            return Err("A pasta local mudou. Revise a cópia antes de continuar.".into());
+        }
+
+        emit_progress(&app, "installing", 0, import.sources.len() as u64);
+        let summaries = import
+            .sources
+            .iter()
+            .map(|source| ModInstallSummary {
+                folder_name: source.item.folder_name.clone(),
+                id: source.item.id.clone(),
+                name: source.item.name.clone(),
+                version: source.item.version.clone(),
+                supported_builds: source.item.supported_builds.clone(),
+                available_mod_ids: source.item.available_mod_ids.clone(),
+                active_mod_ids: source.item.available_mod_ids.clone(),
+            })
+            .collect::<Vec<_>>();
+        install_staged_mods(
+            &staging,
+            &mods_dir,
+            &backup,
+            &summaries,
+            |completed, total| {
+                emit_progress(&app, "installing", completed, total);
+            },
+        )?;
+        Ok(())
+    })();
+
+    if staging.exists() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    copy_result?;
+    emit_progress(&app, "complete", total_size, total_size);
+
+    let entries = workshop_import_entries(&import.sources);
+    Ok(WorkshopModImportResult {
+        entries,
+        unresolved_dependencies: std::mem::take(&mut import.unresolved_dependencies),
+    })
+}
+
+fn normalized_folder_set(folders: Vec<String>) -> Result<HashSet<String>, String> {
+    let mut normalized = HashSet::new();
+    for folder in folders {
+        if !is_safe_mod_folder_name(&folder) {
+            return Err("A confirmação contém uma pasta de mod inválida.".into());
+        }
+        normalized.insert(folder.to_ascii_lowercase());
+    }
+    Ok(normalized)
+}
+
+fn current_workshop_replacements(
+    mods_dir: &Path,
+    sources: &[WorkshopModSource],
+) -> Result<HashSet<String>, String> {
+    let mods_root = fs::canonicalize(mods_dir)
+        .map_err(|_| "Não foi possível acessar a pasta local de mods.".to_string())?;
+    let mut replacements = HashSet::new();
+    for source in sources {
+        let destination = mods_root.join(&source.item.folder_name);
+        match fs::symlink_metadata(&destination) {
+            Ok(metadata) if is_reparse_point(&metadata) || !metadata.is_dir() => {
+                return Err("A pasta local de destino de um mod não é válida.".into());
+            }
+            Ok(_) => {
+                replacements.insert(source.item.folder_name.to_ascii_lowercase());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("Não foi possível conferir a pasta local de destino.".into()),
+        }
+    }
+    Ok(replacements)
+}
+
+fn workshop_mod_directory_size(source: &Path, source_root: &Path) -> Result<u64, String> {
+    let metadata = fs::symlink_metadata(source)
+        .map_err(|_| "Não foi possível ler um arquivo do mod do Workshop.".to_string())?;
+    if is_reparse_point(&metadata) {
+        return Err(
+            "Um mod do Workshop contém um link que não pode ser copiado com segurança.".into(),
+        );
+    }
+    let canonical = fs::canonicalize(source)
+        .map_err(|_| "Não foi possível acessar um arquivo do mod do Workshop.".to_string())?;
+    if !canonical.starts_with(source_root) {
+        return Err("Um arquivo do mod saiu da pasta do Workshop.".into());
+    }
+    if metadata.is_file() {
+        return Ok(metadata.len());
+    }
+    if !metadata.is_dir() {
+        return Err("Um mod do Workshop contém um tipo de arquivo não suportado.".into());
+    }
+
+    let mut total = 0u64;
+    for entry in fs::read_dir(source)
+        .map_err(|_| "Não foi possível ler a pasta do mod do Workshop.".to_string())?
+    {
+        let entry =
+            entry.map_err(|_| "Não foi possível ler um arquivo do mod do Workshop.".to_string())?;
+        total = total
+            .checked_add(workshop_mod_directory_size(&entry.path(), source_root)?)
+            .ok_or_else(|| "O tamanho dos mods excede o limite suportado.".to_string())?;
+    }
+    Ok(total)
+}
+
+fn copy_workshop_mod_directory<F>(
+    source: &Path,
+    source_root: &Path,
+    destination: &Path,
+    cancelled: &AtomicBool,
+    completed: &mut u64,
+    total: u64,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, u64),
+{
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Cópia dos mods cancelada.".into());
+    }
+    let metadata = fs::symlink_metadata(source)
+        .map_err(|_| "Não foi possível ler um arquivo do mod do Workshop.".to_string())?;
+    if is_reparse_point(&metadata) {
+        return Err(
+            "Um mod do Workshop contém um link que não pode ser copiado com segurança.".into(),
+        );
+    }
+    let canonical = fs::canonicalize(source)
+        .map_err(|_| "Não foi possível acessar um arquivo do mod do Workshop.".to_string())?;
+    if !canonical.starts_with(source_root) {
+        return Err("Um arquivo do mod saiu da pasta do Workshop.".into());
+    }
+    if metadata.is_dir() {
+        fs::create_dir(destination)
+            .map_err(|_| "Não foi possível preparar a pasta local do mod.".to_string())?;
+        for entry in fs::read_dir(source)
+            .map_err(|_| "Não foi possível ler a pasta do mod do Workshop.".to_string())?
+        {
+            let entry = entry
+                .map_err(|_| "Não foi possível ler um arquivo do mod do Workshop.".to_string())?;
+            copy_workshop_mod_directory(
+                &entry.path(),
+                source_root,
+                &destination.join(entry.file_name()),
+                cancelled,
+                completed,
+                total,
+                on_progress,
+            )?;
+        }
+        return Ok(());
+    }
+    if !metadata.is_file() {
+        return Err("Um mod do Workshop contém um tipo de arquivo não suportado.".into());
+    }
+
+    let mut input = File::open(source)
+        .map_err(|_| "Não foi possível abrir um arquivo do mod do Workshop.".to_string())?;
+    let mut output = File::create(destination)
+        .map_err(|_| "Não foi possível gravar a cópia local do mod.".to_string())?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Cópia dos mods cancelada.".into());
+        }
+        let read = input
+            .read(&mut buffer)
+            .map_err(|_| "Não foi possível ler um arquivo do mod do Workshop.".to_string())?;
+        if read == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..read])
+            .map_err(|_| "Não foi possível gravar a cópia local do mod.".to_string())?;
+        *completed = completed.saturating_add(read as u64);
+        on_progress(*completed, total);
+    }
+    output
+        .flush()
+        .map_err(|_| "Não foi possível finalizar a cópia local do mod.".to_string())?;
+    Ok(())
 }
 
 fn remove_installed_mods_inner<F>(
@@ -5655,6 +6565,7 @@ pub fn run() {
             open_configured_folder,
             get_launcher_settings,
             set_launcher_language,
+            get_launcher_release_notes,
             set_mod_activation_options,
             set_auto_sort_mod_load_order,
             set_close_launcher_on_game_start,
@@ -5669,6 +6580,10 @@ pub fn run() {
             set_game_archive_url,
             set_mods_folder_url,
             get_installed_mods,
+            get_workshop_mods,
+            get_workshop_mod_thumbnail,
+            prepare_workshop_mod_import,
+            install_workshop_mods,
             activate_mod_preset,
             check_mods_package_update,
             get_installed_mod_thumbnail,
