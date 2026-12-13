@@ -34,9 +34,16 @@ const DRIVE_DOWNLOAD_URL: &str = "https://drive.usercontent.google.com/download?
 const MODS_DRIVE_FOLDER_ID: &str = "1pAIjDbIxr7i2kjouTanhicFdZmQ6DqIC";
 const MODS_DRIVE_FOLDER_URL: &str =
     "https://drive.google.com/drive/folders/1pAIjDbIxr7i2kjouTanhicFdZmQ6DqIC";
+const ZOMBIE_BUDDY_ARCHIVE_ID: &str = "1LixjaS8L0XJd_Esd12-yWO79k7Wdpgir";
+const ZOMBIE_BUDDY_ARCHIVE_SHA256: &str =
+    "476178c390679eb88f9a7c105d2507724ff98186f5600f4b52e12a017a52aca7";
+const PZOPT_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/xD3I/PZ_Optimization/releases?per_page=50";
 const MAX_REMOTE_MANIFEST_SIZE: u64 = 4 * 1024 * 1024;
 const MAX_DRIVE_LIST_RESPONSE_SIZE: u64 = 8 * 1024 * 1024;
 const MAX_GITHUB_RELEASES_RESPONSE_SIZE: u64 = 4 * 1024 * 1024;
+const MAX_INTEGRATION_ARCHIVE_SIZE: u64 = 128 * 1024 * 1024;
+const MAX_INTEGRATION_EXTRACTED_SIZE: u64 = 1024 * 1024 * 1024;
 const MAX_REMOTE_DRIVE_FILES: usize = 10_000;
 const GITHUB_RELEASES_API_URL: &str =
     "https://api.github.com/repos/Maeiro/project-zomboid-launcher/releases?per_page=10";
@@ -94,6 +101,8 @@ struct Settings {
     #[serde(default)]
     zombie_buddy_enabled: Option<bool>,
     #[serde(default)]
+    missing_integrations_prompt_dismissed_for: Vec<String>,
+    #[serde(default)]
     font_size: Option<String>,
 }
 
@@ -122,6 +131,36 @@ struct LauncherReleaseNote {
     title: String,
     published_at: Option<String>,
     body: String,
+}
+
+#[derive(Deserialize)]
+struct PzOptRelease {
+    draft: bool,
+    prerelease: bool,
+    published_at: Option<String>,
+    assets: Vec<PzOptReleaseAsset>,
+}
+
+#[derive(Deserialize)]
+struct PzOptReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct ZombieBuddyPackageManifest {
+    format: u32,
+    #[serde(rename = "runtimeFiles")]
+    runtime_files: ZombieBuddyRuntimeHashes,
+}
+
+#[derive(Deserialize)]
+struct ZombieBuddyRuntimeHashes {
+    #[serde(rename = "zbNativeDll")]
+    zb_native_dll: String,
+    #[serde(rename = "zombieBuddyJar")]
+    zombie_buddy_jar: String,
 }
 
 #[derive(Serialize)]
@@ -161,6 +200,8 @@ struct LauncherSettingsSnapshot {
     zombie_buddy_enabled: bool,
     pz_optimization_detected: bool,
     zombie_buddy_detected: bool,
+    launch_install_available: bool,
+    missing_integrations_prompt_dismissed: bool,
     font_size: String,
 }
 
@@ -585,15 +626,17 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
         .steam_install_dir
         .clone()
         .or(detected_steam_install_dir);
-    let integrations_dir = if settings.launch_via_steam.unwrap_or(false) {
-        steam_game_install_dir_for_settings(&settings)
-    } else {
-        Some(install_dir.clone())
-    };
+    let integrations_dir = selected_launch_install_dir(&settings, &install_dir);
     let launch_integrations = integrations_dir
         .as_deref()
         .map(detect_launch_integrations)
         .unwrap_or_default();
+    let missing_integrations_prompt_dismissed = integrations_dir.as_deref().is_some_and(|path| {
+        settings
+            .missing_integrations_prompt_dismissed_for
+            .iter()
+            .any(|dismissed| same_normalized_path(dismissed, path))
+    });
     let launch_script = settings
         .launch_script
         .clone()
@@ -632,6 +675,8 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
         zombie_buddy_enabled: launch_integrations.enabled(&settings).zombie_buddy,
         pz_optimization_detected: launch_integrations.pz_optimization,
         zombie_buddy_detected: launch_integrations.zombie_buddy,
+        launch_install_available: integrations_dir.as_deref().is_some_and(is_game_install),
+        missing_integrations_prompt_dismissed,
         font_size: settings
             .font_size
             .as_deref()
@@ -742,7 +787,27 @@ fn set_no_steam_mode(app: AppHandle, enabled: bool) -> Result<LauncherSettingsSn
 #[tauri::command]
 fn set_launch_via_steam(app: AppHandle, enabled: bool) -> Result<LauncherSettingsSnapshot, String> {
     let mut settings = read_settings(&app)?;
-    settings.launch_via_steam = Some(enabled);
+    let local_install_dir = selected_install_dir(&app)?;
+    let previous_install_dir = selected_launch_install_dir(&settings, &local_install_dir);
+    let mut next_settings = settings.clone();
+    next_settings.launch_via_steam = Some(enabled);
+    let next_install_dir = selected_launch_install_dir(&next_settings, &local_install_dir);
+    for install_dir in [previous_install_dir.as_deref(), next_install_dir.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if !running_game_processes(install_dir)?.is_empty() {
+            return Err("Feche o Project Zomboid antes de alterar o modo de inicialização.".into());
+        }
+    }
+
+    if let Some(install_dir) = next_install_dir
+        .as_deref()
+        .filter(|path| is_game_install(path))
+    {
+        sync_game_json_launch_args(install_dir, &next_settings)?;
+    }
+    settings = next_settings;
     write_settings(&app, &settings)?;
     get_launcher_settings(app)
 }
@@ -759,8 +824,94 @@ fn set_launch_integration_enabled(
         "zombieBuddy" => settings.zombie_buddy_enabled = Some(enabled),
         _ => return Err("Selecione uma integração de inicialização válida.".into()),
     }
+    let install_dir = launch_install_dir_from_settings(&app, &settings)?;
+    if !running_game_processes(&install_dir)?.is_empty() {
+        return Err(
+            "Feche o Project Zomboid antes de alterar os complementos de inicialização.".into(),
+        );
+    }
+    if is_game_install(&install_dir) {
+        sync_game_json_launch_args(&install_dir, &settings)?;
+    }
     write_settings(&app, &settings)?;
     get_launcher_settings(app)
+}
+
+#[tauri::command]
+fn dismiss_missing_integrations_prompt(app: AppHandle) -> Result<LauncherSettingsSnapshot, String> {
+    let mut settings = read_settings(&app)?;
+    let target = launch_install_dir_from_settings(&app, &settings)?;
+    let target = normalized_path_string(&target);
+    settings
+        .missing_integrations_prompt_dismissed_for
+        .retain(|path| !path.eq_ignore_ascii_case(&target));
+    settings
+        .missing_integrations_prompt_dismissed_for
+        .push(target);
+    if settings.missing_integrations_prompt_dismissed_for.len() > 20 {
+        let excess = settings.missing_integrations_prompt_dismissed_for.len() - 20;
+        settings
+            .missing_integrations_prompt_dismissed_for
+            .drain(0..excess);
+    }
+    write_settings(&app, &settings)?;
+    get_launcher_settings(app)
+}
+
+#[tauri::command]
+async fn install_launch_integration(
+    app: AppHandle,
+    control: State<'_, InstallControl>,
+    integration: String,
+) -> Result<LauncherSettingsSnapshot, String> {
+    if !matches!(integration.as_str(), "pzOptimization" | "zombieBuddy") {
+        return Err("Selecione uma integração de inicialização válida.".into());
+    }
+    if control.busy.swap(true, Ordering::AcqRel) {
+        return Err("Aguarde a operação atual terminar.".into());
+    }
+    control.cancelled.store(false, Ordering::Release);
+
+    let app_for_install = app.clone();
+    let cancelled = control.cancelled.clone();
+    let result = async move {
+        let settings = read_settings(&app_for_install)?;
+        let install_dir = launch_install_dir_from_settings(&app_for_install, &settings)?;
+        if !is_game_install(&install_dir) {
+            return Err("A instalação do jogo selecionada não foi encontrada.".into());
+        }
+        if !running_game_processes(&install_dir)?.is_empty() {
+            return Err("Feche o Project Zomboid antes de instalar complementos.".into());
+        }
+
+        match integration.as_str() {
+            "pzOptimization" => {
+                install_pz_optimization(&app_for_install, &install_dir, &cancelled).await?;
+            }
+            "zombieBuddy" => {
+                install_zombie_buddy(&app_for_install, &install_dir, &settings, cancelled.clone())
+                    .await?;
+            }
+            _ => unreachable!(),
+        }
+
+        let mut updated = read_settings(&app_for_install)?;
+        match integration.as_str() {
+            "pzOptimization" => updated.pz_optimization_enabled = Some(true),
+            "zombieBuddy" => updated.zombie_buddy_enabled = Some(true),
+            _ => unreachable!(),
+        }
+        write_settings(&app_for_install, &updated)?;
+        emit_progress(&app_for_install, "complete", 1, 1);
+        get_launcher_settings(app_for_install)
+    }
+    .await;
+
+    control.busy.store(false, Ordering::Release);
+    if result.is_err() {
+        emit_progress(&app, "complete", 0, 1);
+    }
+    result
 }
 
 #[tauri::command]
@@ -1119,11 +1270,10 @@ async fn launch_game(
         return Err("Aguarde a operação atual terminar.".into());
     }
 
-    let result = tokio::task::spawn_blocking(move || {
-        launch_game_inner(app, restart_steam.unwrap_or(false))
-    })
-    .await
-    .map_err(|_| "Não foi possível iniciar o jogo.".to_string());
+    let result =
+        tokio::task::spawn_blocking(move || launch_game_inner(app, restart_steam.unwrap_or(false)))
+            .await
+            .map_err(|_| "Não foi possível iniciar o jogo.".to_string());
     control.busy.store(false, Ordering::Release);
     result?
 }
@@ -1190,13 +1340,15 @@ fn launch_game_inner(app: AppHandle, restart_steam: bool) -> Result<(), String> 
                     .into(),
             );
         }
-        (fallback_executable, install_dir)
+        (fallback_executable, install_dir.clone())
     };
 
     let is_executable = launch_file
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+    let integrations = detect_launch_integrations(&install_dir);
+    let enabled_integrations = integrations.enabled(&settings);
     let mut command = if is_executable {
         let mut command = Command::new(&launch_file);
         if no_steam_mode {
@@ -1205,14 +1357,18 @@ fn launch_game_inner(app: AppHandle, restart_steam: bool) -> Result<(), String> 
         command
     } else {
         let mut command = Command::new("cmd.exe");
-        let command_args = pz_optimization_launch_command(&launch_file, no_steam_mode)
-            .unwrap_or_else(|| {
-                if no_steam_mode {
-                    format!("\"{}\" -nosteam", normalized_path_string(&launch_file))
-                } else {
-                    format!("\"{}\"", normalized_path_string(&launch_file))
-                }
-            });
+        let command_args = pz_optimization_launch_command(
+            &launch_file,
+            no_steam_mode,
+            integrations.zombie_buddy && enabled_integrations.zombie_buddy,
+        )
+        .unwrap_or_else(|| {
+            if no_steam_mode {
+                format!("\"{}\" -nosteam", normalized_path_string(&launch_file))
+            } else {
+                format!("\"{}\"", normalized_path_string(&launch_file))
+            }
+        });
         #[cfg(windows)]
         {
             command
@@ -1223,6 +1379,14 @@ fn launch_game_inner(app: AppHandle, restart_steam: bool) -> Result<(), String> 
         command.args(["/D", "/C"]).arg(&launch_file);
         command
     };
+    if integrations.pz_optimization && enabled_integrations.pz_optimization {
+        let java_bin = normalized_path_string(&install_dir.join("jre64").join("bin"));
+        let current_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut search_path = std::ffi::OsString::from(java_bin);
+        search_path.push(";");
+        search_path.push(current_path);
+        command.env("PATH", search_path);
+    }
     command.current_dir(&working_dir);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
@@ -1246,7 +1410,9 @@ fn launch_via_steam(no_steam_mode: bool) -> Result<(), String> {
         let _ = no_steam_mode;
         let steam_dir = steam_install_dir()?;
         let mut command = Command::new(steam_dir.join("steam.exe"));
-        command.args(["-applaunch", "108600"]).current_dir(steam_dir);
+        command
+            .args(["-applaunch", "108600"])
+            .current_dir(steam_dir);
         command.creation_flags(0x08000000);
         command
             .spawn()
@@ -1280,6 +1446,792 @@ fn detect_launch_integrations(install_dir: &Path) -> LaunchIntegrationDetection 
     }
 }
 
+async fn install_pz_optimization(
+    app: &AppHandle,
+    install_dir: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    let revision = game_revision(install_dir)?;
+    let client = Client::builder()
+        .user_agent("ProjectZomboidLauncher/1.0")
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| "Não foi possível iniciar a conexão com o GitHub.".to_string())?;
+    let response = client
+        .get(PZOPT_RELEASES_API_URL)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|_| {
+            "Não foi possível conectar ao GitHub para localizar o PZ Optimization.".to_string()
+        })?;
+    if !response.status().is_success() {
+        return Err(
+            "O GitHub não conseguiu localizar uma versão compatível do PZ Optimization.".into(),
+        );
+    }
+    let bytes = read_limited_response(
+        response,
+        MAX_GITHUB_RELEASES_RESPONSE_SIZE,
+        "A lista de versões do PZ Optimization é grande demais.",
+    )
+    .await?;
+    let mut releases: Vec<PzOptRelease> = serde_json::from_slice(&bytes)
+        .map_err(|_| "O GitHub retornou uma lista de versões inválida.".to_string())?;
+    releases.sort_by(|left, right| right.published_at.cmp(&left.published_at));
+    let expected_asset = format!("pzopt-{revision}-classes.zip");
+    let asset = releases
+        .into_iter()
+        .filter(|release| !release.draft && !release.prerelease)
+        .flat_map(|release| release.assets)
+        .find(|asset| asset.name.eq_ignore_ascii_case(&expected_asset))
+        .ok_or_else(|| {
+            format!(
+                "Não há uma versão do PZ Optimization compatível com a revisão {revision} do jogo."
+            )
+        })?;
+    if asset.size == 0 || asset.size > MAX_INTEGRATION_ARCHIVE_SIZE {
+        return Err("O pacote do PZ Optimization tem um tamanho inesperado.".into());
+    }
+
+    let temp_dir = integration_temp_dir()?;
+    let _temp_cleanup = RemoveDirectoryOnDrop(temp_dir.clone());
+    let archive_path = temp_dir.join(&asset.name);
+    download_integration_archive(
+        app,
+        &asset.browser_download_url,
+        asset.size,
+        &archive_path,
+        MAX_INTEGRATION_ARCHIVE_SIZE,
+        cancelled,
+    )
+    .await?;
+    if archive_build_revision(&archive_path)? != revision {
+        let _ = fs::remove_file(&archive_path);
+        return Err(
+            "O GitHub enviou uma versão do PZ Optimization incompatível com este jogo.".into(),
+        );
+    }
+
+    let script_url = "https://raw.githubusercontent.com/xD3I/PZ_Optimization/master/install.ps1";
+    let response = client.get(script_url).send().await.map_err(|_| {
+        "Não foi possível baixar o instalador oficial do PZ Optimization.".to_string()
+    })?;
+    if !response.status().is_success() {
+        return Err("Não foi possível baixar o instalador oficial do PZ Optimization.".into());
+    }
+    let script = read_limited_response(
+        response,
+        2 * 1024 * 1024,
+        "O instalador do PZ Optimization é grande demais.",
+    )
+    .await?;
+    let script_text = String::from_utf8(script)
+        .map_err(|_| "O instalador do PZ Optimization retornou conteúdo inválido.".to_string())?;
+    if !script_text.contains("pzopt-installed.txt")
+        || !script_text.contains("Add-AgentArg")
+        || !script_text.contains("Get-JarRevision")
+    {
+        return Err("O GitHub retornou um instalador inesperado do PZ Optimization.".into());
+    }
+    let script_path = temp_dir.join("pzopt-install.ps1");
+    write_integration_powershell_script(
+        &script_path,
+        &script_text,
+        "Não foi possível preparar o instalador do PZ Optimization.",
+    )?;
+
+    emit_progress(app, "installing", 0, 1);
+    let install_dir = install_dir.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || {
+        run_pzopt_installer(&script_path, &install_dir, &archive_path)
+    })
+    .await
+    .map_err(|_| "O instalador do PZ Optimization foi interrompido.".to_string())?;
+    result?;
+    Ok(())
+}
+
+async fn install_zombie_buddy(
+    app: &AppHandle,
+    install_dir: &Path,
+    settings: &Settings,
+    cancelled: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let temp_dir = integration_temp_dir()?;
+    let _temp_cleanup = RemoveDirectoryOnDrop(temp_dir.clone());
+    let archive_path = temp_dir.join("ZombieBuddy-package.zip");
+    let source = google_drive_source_by_id(ZOMBIE_BUDDY_ARCHIVE_ID)?;
+    download_drive_integration_archive(
+        app,
+        &source,
+        &archive_path,
+        MAX_INTEGRATION_ARCHIVE_SIZE,
+        &cancelled,
+    )
+    .await?;
+    if !hash_file(&archive_path)?.eq_ignore_ascii_case(ZOMBIE_BUDDY_ARCHIVE_SHA256) {
+        let _ = fs::remove_file(&archive_path);
+        return Err("O pacote do ZombieBuddy não passou na verificação de integridade.".into());
+    }
+
+    let extracted_dir = temp_dir.join("ZombieBuddy-extracted");
+    let archive_for_extract = archive_path.clone();
+    let extracted_for_extract = extracted_dir.clone();
+    let app_for_extract = app.clone();
+    let cancelled_for_extract = cancelled.clone();
+    tokio::task::spawn_blocking(move || {
+        extract_integration_archive(
+            &app_for_extract,
+            &archive_for_extract,
+            &extracted_for_extract,
+            &cancelled_for_extract,
+        )
+    })
+    .await
+    .map_err(|_| "Não foi possível preparar os arquivos do ZombieBuddy.".to_string())??;
+
+    verify_zombie_buddy_package(&extracted_dir)?;
+    let mods_dir = user_mods_dir(app)?;
+    let active_ids = read_active_mod_ids(&mods_dir)?;
+    let runtime_dir = extracted_dir.join("runtime");
+    let target_dir = install_dir.to_path_buf();
+    let patch_json = !settings.launch_via_steam.unwrap_or(false);
+    let user_home = app
+        .path()
+        .home_dir()
+        .map_err(|_| "Não foi possível localizar o perfil do usuário.".to_string())?;
+    let runtime_for_install = runtime_dir.clone();
+    let integration_script_dir = temp_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        install_zombie_buddy_runtime(
+            &integration_script_dir,
+            &runtime_for_install,
+            &target_dir,
+            &user_home,
+            patch_json,
+        )
+    })
+    .await
+    .map_err(|_| "Não foi possível instalar o runtime do ZombieBuddy.".to_string())??;
+
+    let mod_source = extracted_dir.join("mods").join("ZombieBuddy");
+    install_profile_mod(app, &mod_source, &mods_dir)?;
+    let mut updated_ids = active_ids;
+    if !updated_ids
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case("ZombieBuddy"))
+    {
+        updated_ids.push("ZombieBuddy".to_string());
+    }
+    if settings.auto_sort_mod_load_order.unwrap_or(true) {
+        updated_ids = order_active_mod_ids(&mods_dir, &user_lua_dir(app)?, &updated_ids);
+    }
+    update_active_mod_ids(&mods_dir, &updated_ids, false)?;
+    emit_progress(app, "installing", 1, 1);
+    Ok(())
+}
+
+fn integration_temp_dir() -> Result<PathBuf, String> {
+    let directory = std::env::temp_dir()
+        .join("pz-launcher-integrations")
+        .join(format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+    fs::create_dir_all(&directory)
+        .map_err(|_| "Não foi possível preparar a pasta temporária de instalação.".to_string())?;
+    Ok(directory)
+}
+
+struct RemoveDirectoryOnDrop(PathBuf);
+
+impl Drop for RemoveDirectoryOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn game_revision(install_dir: &Path) -> Result<String, String> {
+    let jar_path = install_dir.join("projectzomboid.jar");
+    let file = File::open(jar_path)
+        .map_err(|_| "Não foi possível ler a versão desta instalação do jogo.".to_string())?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|_| "O arquivo principal do jogo está inválido.".to_string())?;
+    let mut version_class = archive
+        .by_name("zombie/GitVersion.class")
+        .map_err(|_| "Não foi possível localizar a revisão desta versão do jogo.".to_string())?;
+    let mut bytes = Vec::new();
+    version_class
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Não foi possível ler a revisão desta versão do jogo.".to_string())?;
+    let version = String::from_utf8_lossy(&bytes);
+    Regex::new(r"(?i)\b[0-9a-f]{10}\b")
+        .ok()
+        .and_then(|regex| {
+            regex
+                .find(&version)
+                .map(|matched| matched.as_str().to_ascii_lowercase())
+        })
+        .ok_or_else(|| "Não foi possível identificar a revisão desta versão do jogo.".into())
+}
+
+fn archive_build_revision(archive_path: &Path) -> Result<String, String> {
+    let file = File::open(archive_path)
+        .map_err(|_| "Não foi possível abrir o pacote do PZ Optimization.".to_string())?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|_| "O pacote do PZ Optimization está corrompido.".to_string())?;
+    let mut build_info = archive
+        .by_name("pzopt/build-info.properties")
+        .map_err(|_| {
+            "O pacote baixado não é uma versão reconhecida do PZ Optimization.".to_string()
+        })?;
+    let mut contents = String::new();
+    build_info
+        .read_to_string(&mut contents)
+        .map_err(|_| "Não foi possível ler a versão do pacote do PZ Optimization.".to_string())?;
+    Regex::new(r"(?m)^revision=(\S+)")
+        .ok()
+        .and_then(|regex| {
+            regex
+                .captures(&contents)
+                .and_then(|captures| captures.get(1))
+        })
+        .map(|matched| matched.as_str().to_ascii_lowercase())
+        .ok_or_else(|| "O pacote do PZ Optimization não informa a revisão do jogo.".into())
+}
+
+async fn download_integration_archive(
+    app: &AppHandle,
+    url: &str,
+    expected_size: u64,
+    destination: &Path,
+    maximum_size: u64,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    let client = Client::builder()
+        .user_agent("ProjectZomboidLauncher/1.0")
+        .connect_timeout(Duration::from_secs(25))
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|_| "Não foi possível iniciar o download do complemento.".to_string())?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| "Não foi possível baixar os arquivos do complemento.".to_string())?;
+    if !response.status().is_success() || is_html_response(&response) {
+        return Err("O servidor não entregou o pacote do complemento.".into());
+    }
+    let content_length = response.content_length().unwrap_or(expected_size);
+    if content_length > maximum_size || (expected_size > 0 && content_length != expected_size) {
+        return Err("O pacote do complemento tem um tamanho inesperado.".into());
+    }
+    stream_integration_response(
+        app,
+        response,
+        destination,
+        content_length,
+        maximum_size,
+        cancelled,
+    )
+    .await
+}
+
+async fn download_drive_integration_archive(
+    app: &AppHandle,
+    source: &GoogleDriveSource,
+    destination: &Path,
+    maximum_size: u64,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    let client = Client::builder()
+        .user_agent("ProjectZomboidLauncher/1.0")
+        .connect_timeout(Duration::from_secs(25))
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|_| "Não foi possível iniciar o download do ZombieBuddy.".to_string())?;
+    let response = google_drive_get(&client, source, None).await?;
+    if !response.status().is_success() || is_html_response(&response) {
+        return Err("O Google Drive não entregou o pacote do ZombieBuddy.".into());
+    }
+    let content_length = response.content_length().unwrap_or(0);
+    if content_length > maximum_size {
+        return Err("O pacote do ZombieBuddy excede o tamanho permitido.".into());
+    }
+    stream_integration_response(
+        app,
+        response,
+        destination,
+        content_length,
+        maximum_size,
+        cancelled,
+    )
+    .await
+}
+
+async fn stream_integration_response(
+    app: &AppHandle,
+    response: Response,
+    destination: &Path,
+    total: u64,
+    maximum_size: u64,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    let mut file = AsyncOpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(destination)
+        .await
+        .map_err(|_| "Não foi possível gravar o pacote do complemento.".to_string())?;
+    let mut received = 0u64;
+    let mut last_update = Instant::now();
+    let mut chunks = response.bytes_stream();
+    loop {
+        let next_chunk = tokio::select! {
+            chunk = chunks.next() => chunk,
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                if cancelled.load(Ordering::Acquire) {
+                    let _ = fs::remove_file(destination);
+                    return Err("Instalação cancelada.".into());
+                }
+                continue;
+            }
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        if cancelled.load(Ordering::Acquire) {
+            let _ = fs::remove_file(destination);
+            return Err("Instalação cancelada.".into());
+        }
+        let chunk = chunk.map_err(|_| "O download do complemento foi interrompido.".to_string())?;
+        received = received.saturating_add(chunk.len() as u64);
+        if received > maximum_size || (total > 0 && received > total) {
+            let _ = fs::remove_file(destination);
+            return Err("O servidor enviou um pacote maior que o esperado.".into());
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|_| "Não foi possível gravar o pacote do complemento.".to_string())?;
+        if last_update.elapsed() >= Duration::from_millis(180) {
+            emit_progress(app, "downloading", received, total.max(received));
+            last_update = Instant::now();
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|_| "Não foi possível concluir o pacote do complemento.".to_string())?;
+    if received == 0 || (total > 0 && received != total) {
+        let _ = fs::remove_file(destination);
+        return Err("O download do complemento ficou incompleto.".into());
+    }
+    emit_progress(app, "downloading", received, total.max(received));
+    Ok(())
+}
+
+fn extract_integration_archive(
+    app: &AppHandle,
+    archive_path: &Path,
+    destination: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    fs::create_dir_all(destination)
+        .map_err(|_| "Não foi possível preparar os arquivos do ZombieBuddy.".to_string())?;
+    let file = File::open(archive_path)
+        .map_err(|_| "Não foi possível abrir o pacote do ZombieBuddy.".to_string())?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|_| "O pacote do ZombieBuddy está corrompido.".to_string())?;
+    if archive.len() > 50_000 {
+        return Err("O pacote do ZombieBuddy contém itens demais.".into());
+    }
+    let mut total = 0u64;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|_| "O pacote do ZombieBuddy está corrompido.".to_string())?;
+        total = total
+            .checked_add(entry.size())
+            .filter(|size| *size <= MAX_INTEGRATION_EXTRACTED_SIZE)
+            .ok_or_else(|| "O conteúdo extraído do ZombieBuddy é grande demais.".to_string())?;
+    }
+    drop(archive);
+
+    let file = File::open(archive_path)
+        .map_err(|_| "Não foi possível abrir o pacote do ZombieBuddy.".to_string())?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|_| "O pacote do ZombieBuddy está corrompido.".to_string())?;
+    let mut completed = 0u64;
+    let mut buffer = vec![0u8; 128 * 1024];
+    emit_progress(app, "extracting", 0, total.max(1));
+    for index in 0..archive.len() {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Instalação cancelada.".into());
+        }
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|_| "O pacote do ZombieBuddy está corrompido.".to_string())?;
+        let relative = entry
+            .enclosed_name()
+            .ok_or_else(|| "O pacote do ZombieBuddy contém um caminho inválido.".to_string())?
+            .to_path_buf();
+        let path = destination.join(relative);
+        if !path.starts_with(destination)
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        {
+            return Err("O pacote do ZombieBuddy contém um caminho não permitido.".into());
+        }
+        if entry.is_dir() {
+            fs::create_dir_all(&path)
+                .map_err(|_| "Não foi possível criar uma pasta do ZombieBuddy.".to_string())?;
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|_| "Não foi possível criar uma pasta do ZombieBuddy.".to_string())?;
+        }
+        let mut output = File::create(&path)
+            .map_err(|_| "Não foi possível extrair os arquivos do ZombieBuddy.".to_string())?;
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Instalação cancelada.".into());
+            }
+            let count = entry
+                .read(&mut buffer)
+                .map_err(|_| "O pacote do ZombieBuddy está corrompido.".to_string())?;
+            if count == 0 {
+                break;
+            }
+            output
+                .write_all(&buffer[..count])
+                .map_err(|_| "Não foi possível extrair os arquivos do ZombieBuddy.".to_string())?;
+            completed = completed.saturating_add(count as u64);
+        }
+        if completed % (512 * 1024) < buffer.len() as u64 {
+            emit_progress(app, "extracting", completed, total.max(1));
+        }
+    }
+    emit_progress(app, "extracting", total, total.max(1));
+    Ok(())
+}
+
+fn verify_zombie_buddy_package(directory: &Path) -> Result<(), String> {
+    let manifest_path = directory.join("manifest.json");
+    let manifest_bytes = fs::read(manifest_path)
+        .map_err(|_| "O pacote do ZombieBuddy não contém o manifesto esperado.".to_string())?;
+    let manifest: ZombieBuddyPackageManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|_| "O manifesto do ZombieBuddy está inválido.".to_string())?;
+    if manifest.format != 1 {
+        return Err("O pacote do ZombieBuddy usa um formato não compatível.".into());
+    }
+    let files = [
+        ("zbNative.dll", manifest.runtime_files.zb_native_dll),
+        ("ZombieBuddy.jar", manifest.runtime_files.zombie_buddy_jar),
+    ];
+    for (name, expected_hash) in files {
+        if !is_sha256_hex(&expected_hash) {
+            return Err("O manifesto do ZombieBuddy contém um hash inválido.".into());
+        }
+        let actual = hash_file(&directory.join("runtime").join(name))?;
+        if !actual.eq_ignore_ascii_case(&expected_hash) {
+            return Err(format!(
+                "O arquivo {name} do ZombieBuddy não passou na verificação."
+            ));
+        }
+    }
+    let mod_info_path = directory
+        .join("mods")
+        .join("ZombieBuddy")
+        .join("42")
+        .join("mod.info");
+    let mod_info = fs::read_to_string(mod_info_path)
+        .map_err(|_| "O pacote não contém o mod ZombieBuddy para Build 42.".to_string())?;
+    if !mod_info
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case("id=ZombieBuddy"))
+    {
+        return Err("O mod incluído no pacote não é uma versão válida do ZombieBuddy.".into());
+    }
+    Ok(())
+}
+
+fn install_zombie_buddy_runtime(
+    temp_dir: &Path,
+    runtime_dir: &Path,
+    install_dir: &Path,
+    user_home: &Path,
+    patch_json: bool,
+) -> Result<(), String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let backup_dir = user_home
+        .join("Zomboid")
+        .join("launcher-backups")
+        .join(format!("ZombieBuddy-{stamp}-{}", std::process::id()));
+    let script_path = temp_dir.join("install-zombiebuddy.ps1");
+    let patch_json = if patch_json { "$true" } else { "$false" };
+    let script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+$target = {target}
+$source = {source}
+$backup = {backup}
+$patchJson = {patch_json}
+$files = @('zbNative.dll', 'ZombieBuddy.jar')
+$hadFiles = @{{}}
+$jsonPath = Join-Path $target 'ProjectZomboid64.json'
+$jsonBackup = Join-Path $backup 'ProjectZomboid64.json'
+$jsonExisted = Test-Path -LiteralPath $jsonPath
+try {{
+    New-Item -ItemType Directory -Force -Path $backup | Out-Null
+    foreach ($name in $files) {{
+        $destination = Join-Path $target $name
+        $sourceFile = Join-Path $source $name
+        if (-not (Test-Path -LiteralPath $sourceFile -PathType Leaf)) {{ throw "Missing staged file: $name" }}
+        $hadFiles[$name] = Test-Path -LiteralPath $destination
+        if ($hadFiles[$name]) {{ Copy-Item -LiteralPath $destination -Destination (Join-Path $backup $name) -Force }}
+        $temporary = Join-Path $target ('.pz-launcher-' + $name + '.tmp')
+        Copy-Item -LiteralPath $sourceFile -Destination $temporary -Force
+        Move-Item -LiteralPath $temporary -Destination $destination -Force
+    }}
+    if ($patchJson) {{
+        if (-not $jsonExisted) {{ throw 'ProjectZomboid64.json was not found.' }}
+        Copy-Item -LiteralPath $jsonPath -Destination $jsonBackup -Force
+        $config = Get-Content -LiteralPath $jsonPath -Raw | ConvertFrom-Json
+        $vmArgs = @($config.vmArgs)
+        if (-not ($vmArgs | Where-Object {{ $_ -match '^-agentlib:zbNative(?:=|$)' }})) {{
+            $config.vmArgs = @('-agentlib:zbNative') + $vmArgs
+        }}
+        $temporaryJson = Join-Path $target '.pz-launcher-ProjectZomboid64.json.tmp'
+        $encoding = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($temporaryJson, ($config | ConvertTo-Json -Depth 100), $encoding)
+        Move-Item -LiteralPath $temporaryJson -Destination $jsonPath -Force
+    }}
+}} catch {{
+    foreach ($name in $files) {{
+        $destination = Join-Path $target $name
+        $saved = Join-Path $backup $name
+        if (Test-Path -LiteralPath $saved -PathType Leaf) {{ Copy-Item -LiteralPath $saved -Destination $destination -Force }}
+        elseif ($hadFiles.ContainsKey($name) -and -not $hadFiles[$name] -and (Test-Path -LiteralPath $destination)) {{ Remove-Item -LiteralPath $destination -Force }}
+    }}
+    if ($patchJson -and (Test-Path -LiteralPath $jsonBackup)) {{ Copy-Item -LiteralPath $jsonBackup -Destination $jsonPath -Force }}
+    throw
+}}
+"#,
+        target = powershell_single_quote(&normalized_path_string(install_dir)),
+        source = powershell_single_quote(&normalized_path_string(runtime_dir)),
+        backup = powershell_single_quote(&normalized_path_string(&backup_dir)),
+    );
+    write_integration_powershell_script(
+        &script_path,
+        &script,
+        "Não foi possível preparar o instalador do ZombieBuddy.",
+    )?;
+    let elevated = !can_write_to_directory(install_dir);
+    run_powershell_script(&script_path, &[], elevated)
+}
+
+fn install_profile_mod(app: &AppHandle, source: &Path, mods_dir: &Path) -> Result<(), String> {
+    if !source.join("42").join("mod.info").is_file() {
+        return Err("O pacote do ZombieBuddy não contém o mod Build 42.".into());
+    }
+    ensure_directory(mods_dir, "Não foi possível acessar a pasta de mods.")?;
+    let destination = mods_dir.join("ZombieBuddy");
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = mods_dir.join(format!(".pz-launcher-zombiebuddy-{stamp}.tmp"));
+    let previous = mods_dir.join(format!(".pz-launcher-zombiebuddy-{stamp}.old"));
+    copy_directory_tree(source, &temporary)?;
+
+    let existing = match fs::symlink_metadata(&destination) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            let _ = fs::remove_dir_all(&temporary);
+            return Err("A pasta local do ZombieBuddy não é uma pasta válida.".into());
+        }
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => {
+            let _ = fs::remove_dir_all(&temporary);
+            return Err("Não foi possível acessar a instalação local do ZombieBuddy.".into());
+        }
+    };
+    if existing {
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| "Não foi possível localizar o perfil do usuário.".to_string())?;
+        let backup_root = home
+            .join("Zomboid")
+            .join("launcher-backups")
+            .join(format!("ZombieBuddy-mod-{stamp}"));
+        copy_directory_tree(&destination, &backup_root)?;
+        if fs::rename(&destination, &previous).is_err() {
+            let _ = fs::remove_dir_all(&temporary);
+            return Err("Não foi possível substituir a versão local do ZombieBuddy.".into());
+        }
+    }
+    if fs::rename(&temporary, &destination).is_err() {
+        if existing {
+            let _ = fs::rename(&previous, &destination);
+        }
+        let _ = fs::remove_dir_all(&temporary);
+        return Err("Não foi possível instalar o mod ZombieBuddy na pasta do perfil.".into());
+    }
+    if existing {
+        let _ = fs::remove_dir_all(&previous);
+    }
+    Ok(())
+}
+
+fn copy_directory_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(source)
+        .map_err(|_| "Não foi possível acessar os arquivos do mod ZombieBuddy.".to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("A pasta do mod ZombieBuddy não é válida.".into());
+    }
+    fs::create_dir_all(destination)
+        .map_err(|_| "Não foi possível criar a pasta do mod ZombieBuddy.".to_string())?;
+    for entry in fs::read_dir(source)
+        .map_err(|_| "Não foi possível ler os arquivos do mod ZombieBuddy.".to_string())?
+    {
+        let entry = entry
+            .map_err(|_| "Não foi possível ler os arquivos do mod ZombieBuddy.".to_string())?;
+        let metadata = entry
+            .file_type()
+            .map_err(|_| "Não foi possível verificar um arquivo do mod ZombieBuddy.".to_string())?;
+        let target = destination.join(entry.file_name());
+        if metadata.is_symlink() {
+            return Err("O mod ZombieBuddy contém um atalho que não pode ser instalado.".into());
+        }
+        if metadata.is_dir() {
+            copy_directory_tree(&entry.path(), &target)?;
+        } else if metadata.is_file() {
+            fs::copy(entry.path(), &target).map_err(|_| {
+                "Não foi possível copiar um arquivo do mod ZombieBuddy.".to_string()
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn powershell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn write_integration_powershell_script(
+    path: &Path,
+    script: &str,
+    error: &str,
+) -> Result<(), String> {
+    let script = script.strip_prefix('\u{feff}').unwrap_or(script);
+    let mut contents = Vec::with_capacity(script.len() + 3);
+    contents.extend_from_slice(&[0xef, 0xbb, 0xbf]);
+    contents.extend_from_slice(script.as_bytes());
+    fs::write(path, contents).map_err(|_| error.to_string())
+}
+
+fn can_write_to_directory(directory: &Path) -> bool {
+    let path = directory.join(format!(
+        ".pz-launcher-permission-{}-{}.tmp",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => {
+            drop(file);
+            fs::remove_file(path).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
+fn run_pzopt_installer(
+    script_path: &Path,
+    install_dir: &Path,
+    archive_path: &Path,
+) -> Result<(), String> {
+    let args = vec![
+        "-Dir".to_string(),
+        normalized_path_string(install_dir),
+        "-Zip".to_string(),
+        normalized_path_string(archive_path),
+    ];
+    run_powershell_script(script_path, &args, !can_write_to_directory(install_dir))
+}
+
+fn run_powershell_script(
+    script_path: &Path,
+    script_args: &[String],
+    elevated: bool,
+) -> Result<(), String> {
+    let mut command = Command::new("powershell.exe");
+    command
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script_path);
+    if !elevated {
+        command.args(script_args);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let output = command
+            .output()
+            .map_err(|_| "Não foi possível iniciar o instalador do complemento.".to_string())?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let details = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if details.is_empty() {
+            "O instalador do complemento não conseguiu concluir a instalação.".into()
+        } else {
+            format!("O instalador do complemento não conseguiu concluir a instalação: {details}")
+        });
+    }
+
+    let mut argument_line = format!(
+        "-NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+        normalized_path_string(script_path).replace('"', "\"\"")
+    );
+    for argument in script_args {
+        argument_line.push_str(&format!(" \"{}\"", argument.replace('"', "\"\"")));
+    }
+    let wrapper = format!(
+        "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList {}; exit $p.ExitCode",
+        powershell_single_quote(&argument_line)
+    );
+    let mut command = Command::new("powershell.exe");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &wrapper]);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    let output = command.output().map_err(|_| {
+        "Não foi possível solicitar permissão para instalar o complemento.".to_string()
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let details = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(if details.is_empty() {
+        "A instalação foi cancelada ou o Windows não concedeu permissão.".into()
+    } else {
+        format!("A instalação foi cancelada ou o Windows não concedeu permissão: {details}")
+    })
+}
+
 #[cfg(windows)]
 fn prepare_steam_launch_options(
     install_dir: &Path,
@@ -1292,13 +2244,8 @@ fn prepare_steam_launch_options(
     let config = fs::read_to_string(&config_path)
         .map_err(|_| "Não foi possível ler as opções de inicialização da Steam.".to_string())?;
     let current = vdf_launch_options(&config)?;
-    let desired = compose_steam_launch_options(
-        &current,
-        install_dir,
-        integrations,
-        enabled,
-        no_steam_mode,
-    )?;
+    let desired =
+        compose_steam_launch_options(&current, install_dir, integrations, enabled, no_steam_mode)?;
     if current == desired {
         return Ok(());
     }
@@ -1312,9 +2259,8 @@ fn prepare_steam_launch_options(
     let config = fs::read_to_string(&config_path)
         .map_err(|_| "Não foi possível ler as opções de inicialização da Steam.".to_string())?;
     let current = vdf_launch_options(&config)?;
-    let desired = compose_steam_launch_options(
-        &current, install_dir, integrations, enabled, no_steam_mode,
-    )?;
+    let desired =
+        compose_steam_launch_options(&current, install_dir, integrations, enabled, no_steam_mode)?;
     let updated = set_vdf_launch_options(&config, &desired)?;
     if steam_client_is_running()? {
         return Err("A Steam foi reaberta antes de salvar as opções. Tente novamente.".into());
@@ -1992,7 +2938,11 @@ fn steam_client_is_running() -> Result<bool, String> {
         .contains("steam.exe"))
 }
 
-fn pz_optimization_launch_command(launch_file: &Path, no_steam_mode: bool) -> Option<String> {
+fn pz_optimization_launch_command(
+    launch_file: &Path,
+    no_steam_mode: bool,
+    zombie_buddy_enabled: bool,
+) -> Option<String> {
     let script = fs::read_to_string(launch_file).ok()?;
     let commands = script
         .lines()
@@ -2018,18 +2968,121 @@ fn pz_optimization_launch_command(launch_file: &Path, no_steam_mode: bool) -> Op
     let script_dir = normalized_path_string(launch_file.parent()?);
     let script_dir = format!("{}\\", script_dir.trim_end_matches(['\\', '/']));
     let mut command = line.replace("%~dp0", &script_dir);
+    let optimization_wrapper = launch_file.parent()?.join("pzopt-launch.cmd");
+    if !optimization_wrapper.is_file() {
+        let wrapper_argument = format!("\"{}\" ", normalized_path_string(&optimization_wrapper));
+        command = command.replacen(&wrapper_argument, "", 1);
+    }
+    let zombie_buddy_argument = Regex::new(r"(?i)\s+-agentlib:zbNative(?:=\S+)?").ok()?;
+    let has_zombie_buddy_argument = zombie_buddy_argument.is_match(&command);
+    command = zombie_buddy_argument.replace_all(&command, "").into_owned();
     let ends_with_no_steam = command
         .trim_end()
         .to_ascii_lowercase()
         .ends_with("-nosteam");
-    if no_steam_mode && !ends_with_no_steam {
-        command.push_str(" -nosteam");
-    } else if !no_steam_mode && ends_with_no_steam {
+    if ends_with_no_steam {
         let end = command.trim_end().len() - "-nosteam".len();
         command.truncate(end);
         command.truncate(command.trim_end().len());
     }
+    if has_zombie_buddy_argument {
+        let trimmed = command.trim_end();
+        if let Some(without_marker) = trimmed.strip_suffix("--") {
+            command = without_marker.trim_end().to_string();
+        }
+    }
+    if zombie_buddy_enabled {
+        command.push_str(" -agentlib:zbNative --");
+    }
+    if no_steam_mode {
+        command.push_str(" -nosteam");
+    }
     Some(command)
+}
+
+fn sync_game_json_launch_args(install_dir: &Path, settings: &Settings) -> Result<(), String> {
+    let detected = detect_launch_integrations(install_dir);
+    let enabled = detected.enabled(settings);
+    let update_pzopt = detected.pz_optimization;
+    let update_zombie_buddy = detected.zombie_buddy;
+    if !update_pzopt && !update_zombie_buddy {
+        return Ok(());
+    }
+    let patch_pzopt = update_pzopt;
+    let patch_zombie_buddy = update_zombie_buddy;
+    let enable_pzopt = enabled.pz_optimization;
+    let enable_zombie_buddy = enabled.zombie_buddy && !settings.launch_via_steam.unwrap_or(false);
+    let json_path = install_dir.join("ProjectZomboid64.json");
+    if !json_path.is_file() {
+        return Err("Não foi possível localizar as opções de inicialização do jogo.".into());
+    }
+    let current_json = fs::read(&json_path)
+        .map_err(|_| "Não foi possível ler as opções de inicialização do jogo.".to_string())?;
+    let current_config: serde_json::Value = serde_json::from_slice(&current_json)
+        .map_err(|_| "As opções de inicialização do jogo estão inválidas.".to_string())?;
+    let vm_args = current_config
+        .get("vmArgs")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            "As opções de inicialização do jogo não têm uma lista vmArgs válida.".to_string()
+        })?;
+    let has_pzopt = vm_args.iter().any(|argument| {
+        argument.as_str().is_some_and(|value| {
+            value.eq_ignore_ascii_case("-javaagent:pzopt/agent/pzopt-agent.jar")
+        })
+    });
+    let has_zombie_buddy = vm_args.iter().any(|argument| {
+        argument
+            .as_str()
+            .is_some_and(|value| value.to_ascii_lowercase().starts_with("-agentlib:zbnative"))
+    });
+    if (!update_pzopt || has_pzopt == enable_pzopt)
+        && (!update_zombie_buddy || has_zombie_buddy == enable_zombie_buddy)
+    {
+        return Ok(());
+    }
+    let temp_dir = integration_temp_dir()?;
+    let _temp_cleanup = RemoveDirectoryOnDrop(temp_dir.clone());
+    let script_path = temp_dir.join("sync-game-launch-options.ps1");
+    let script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+$path = {path}
+$config = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+$vmArgs = @($config.vmArgs)
+if ({patch_pzopt}) {{
+    $vmArgs = @($vmArgs | Where-Object {{ $_ -ine '-javaagent:pzopt/agent/pzopt-agent.jar' }})
+    if ({enable_pzopt}) {{ $vmArgs = @('-javaagent:pzopt/agent/pzopt-agent.jar') + $vmArgs }}
+}}
+if ({patch_zombie_buddy}) {{
+    $vmArgs = @($vmArgs | Where-Object {{ $_ -notmatch '^-agentlib:zbNative(?:=|$)' }})
+    if ({enable_zombie_buddy}) {{ $vmArgs = @('-agentlib:zbNative') + $vmArgs }}
+}}
+$config.vmArgs = $vmArgs
+$temporary = $path + '.pz-launcher.tmp'
+$encoding = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($temporary, ($config | ConvertTo-Json -Depth 100), $encoding)
+Move-Item -LiteralPath $temporary -Destination $path -Force
+"#,
+        path = powershell_single_quote(&normalized_path_string(&json_path)),
+        patch_pzopt = if patch_pzopt { "$true" } else { "$false" },
+        patch_zombie_buddy = if patch_zombie_buddy {
+            "$true"
+        } else {
+            "$false"
+        },
+        enable_pzopt = if enable_pzopt { "$true" } else { "$false" },
+        enable_zombie_buddy = if enable_zombie_buddy {
+            "$true"
+        } else {
+            "$false"
+        },
+    );
+    write_integration_powershell_script(
+        &script_path,
+        &script,
+        "Não foi possível preparar as opções de inicialização.",
+    )?;
+    run_powershell_script(&script_path, &[], !can_write_to_directory(install_dir))
 }
 
 fn status_for(app: &AppHandle, busy: bool) -> Result<LauncherStatus, String> {
@@ -2052,6 +3105,30 @@ fn selected_install_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .home_dir()
         .map_err(|_| "Não foi possível encontrar o perfil do usuário.".to_string())?;
     Ok(home.join("Games").join("ProjectZomboid"))
+}
+
+fn selected_launch_install_dir(settings: &Settings, local_install_dir: &Path) -> Option<PathBuf> {
+    if settings.launch_via_steam.unwrap_or(false) {
+        steam_game_install_dir_for_settings(settings)
+    } else {
+        Some(normalize_windows_path(local_install_dir))
+    }
+}
+
+fn same_normalized_path(left: &str, right: &Path) -> bool {
+    normalize_windows_path(Path::new(left))
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&normalized_path_string(right))
+}
+
+fn launch_install_dir_from_settings(
+    app: &AppHandle,
+    settings: &Settings,
+) -> Result<PathBuf, String> {
+    let local_install_dir = selected_install_dir(app)?;
+    selected_launch_install_dir(settings, &local_install_dir).ok_or_else(|| {
+        "Não foi possível localizar a instalação do jogo selecionada nas configurações.".into()
+    })
 }
 
 fn user_mods_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -6620,6 +7697,8 @@ pub fn run() {
             set_no_steam_mode,
             set_launch_via_steam,
             set_launch_integration_enabled,
+            dismiss_missing_integrations_prompt,
+            install_launch_integration,
             set_launcher_font_size,
             close_launcher,
             set_mods_dir,

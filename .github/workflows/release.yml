@@ -77,9 +77,9 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: Project Zomboid Launcher ${{ github.ref_name }}
           releaseBody: |
-            ## Fixed
-            - Fixed the PZOpt launch path sent to Steam. Windows extended paths such as `\\?\D:\...` are now converted to normal drive or UNC paths before they reach Steam, command scripts, and Explorer.
-            - Normalized game, Steam, mods, and startup-script paths when saving and displaying launcher settings. Existing saved paths are cleaned up automatically when settings are loaded.
+            ## Added
+            - Added one-click installers for PZ Optimization and ZombieBuddy. PZ Optimization downloads the build matching the selected game installation's revision; ZombieBuddy installs its runtime into the selected local or Steam game folder and its Build 42 mod into the user's profile.
+            - Added a startup recommendation when either add-on is missing, with direct installation actions and an option to stop showing the recommendation for that installation. Installing ZombieBuddy preserves the user's other active mods.
           releaseDraft: true
           uploadUpdaterJson: true
           uploadWorkflowArtifacts: true

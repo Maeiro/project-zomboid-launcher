@@ -73,6 +73,8 @@ type LauncherSettings = {
   zombieBuddyEnabled: boolean;
   pzOptimizationDetected: boolean;
   zombieBuddyDetected: boolean;
+  launchInstallAvailable: boolean;
+  missingIntegrationsPromptDismissed: boolean;
 };
 
 type InstallProgress = {
@@ -160,7 +162,8 @@ type RemoveModsResult = {
 };
 
 type Page = "game" | "mods" | "settings";
-type Operation = "game" | "mods" | "remove" | "workshop" | null;
+type Operation = "game" | "mods" | "remove" | "workshop" | "integrations" | null;
+type LaunchIntegration = "pzOptimization" | "zombieBuddy";
 type InstallationAction = "moving" | "deleting" | null;
 type ModFilter = "all" | "package" | "outside";
 type ModsSource = "local" | "workshop";
@@ -293,6 +296,8 @@ function App() {
           zombieBuddyEnabled: false,
           pzOptimizationDetected: false,
           zombieBuddyDetected: false,
+          launchInstallAvailable: true,
+          missingIntegrationsPromptDismissed: false,
         }
       : null,
   );
@@ -306,6 +311,7 @@ function App() {
   const [gameProcessState, setGameProcessState] = useState<GameProcessState>(previewMode ? "notRunning" : "checking");
   const [showForceStopConfirmation, setShowForceStopConfirmation] = useState(false);
   const [showSteamRestartConfirmation, setShowSteamRestartConfirmation] = useState(false);
+  const [missingIntegrationsPrompt, setMissingIntegrationsPrompt] = useState<LaunchIntegration[] | null>(null);
   const [forceStoppingGame, setForceStoppingGame] = useState(false);
   const gameProcessCheckInFlight = useRef<Promise<void> | null>(null);
   const lastObservedGameRunning = useRef<boolean | null>(null);
@@ -1056,7 +1062,7 @@ function App() {
   }
 
   async function saveLaunchIntegrationEnabled(
-    integration: "pzOptimization" | "zombieBuddy",
+    integration: LaunchIntegration,
     enabled: boolean,
   ) {
     setSettingsBusy(true);
@@ -1078,6 +1084,35 @@ function App() {
     }
   }
 
+  async function installLaunchIntegration(integration: LaunchIntegration) {
+    setMessage("");
+    setOperation("integrations");
+    setCancelling(false);
+    setProgress({ stage: "downloading", completed: 0, total: 0 });
+    try {
+      const settings = await invoke<LauncherSettings>("install_launch_integration", { integration });
+      setLauncherSettings(settings);
+      if (integration === "zombieBuddy") {
+        await refreshInstalledMods().catch(() => undefined);
+      }
+      setMessage(integration === "pzOptimization"
+        ? "PZ Optimization instalado e ativado para esta instalação."
+        : "ZombieBuddy instalado e ativado. Seus outros mods ativos foram preservados.");
+      setMessageType("success");
+      setMissingIntegrationsPrompt((current) => {
+        if (!current) return null;
+        const remaining = current.filter((item) => item !== integration);
+        return remaining.length ? remaining : null;
+      });
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
+    } finally {
+      setOperation(null);
+      setProgress(null);
+    }
+  }
+
   async function saveArchiveSource(kind: "game" | "mods", url: string | null) {
     setSettingsBusy(true);
     try {
@@ -1096,7 +1131,17 @@ function App() {
     }
   }
 
-  async function launchInstalledGame(restartSteam = false) {
+  async function launchInstalledGame(restartSteam = false, bypassIntegrationWarning = false) {
+    if (!bypassIntegrationWarning && launcherSettings && !launcherSettings.missingIntegrationsPromptDismissed) {
+      const missing = [
+        ...(!launcherSettings.pzOptimizationDetected ? ["pzOptimization" as const] : []),
+        ...(!launcherSettings.zombieBuddyDetected ? ["zombieBuddy" as const] : []),
+      ];
+      if (missing.length > 0 && launcherSettings.launchInstallAvailable) {
+        setMissingIntegrationsPrompt(missing);
+        return;
+      }
+    }
     const startedAt = Date.now();
     setLaunching(true);
     try {
@@ -1114,6 +1159,17 @@ function App() {
       setMessageType("error");
     } finally {
       setLaunching(false);
+    }
+  }
+
+  async function dismissMissingIntegrationsPrompt() {
+    try {
+      const settings = await invoke<LauncherSettings>("dismiss_missing_integrations_prompt");
+      setLauncherSettings(settings);
+      setMissingIntegrationsPrompt(null);
+    } catch (error) {
+      setMessage(String(error));
+      setMessageType("error");
     }
   }
 
@@ -1345,14 +1401,16 @@ function App() {
             : t("Não foi possível concluir a atualização. Tente novamente ou continue sem atualizar.");
   const percent = progressPercent(progress);
   const progressTitle = t(progress?.stage === "installing"
-    ? operation === "workshop" ? "Instalando mods localmente" : "Atualizando a pasta de mods"
+    ? operation === "workshop" ? "Instalando mods localmente" : operation === "integrations" ? "Instalando complemento do jogo" : "Atualizando a pasta de mods"
     : progress?.stage === "removing"
       ? "Removendo mods selecionados"
     : progress?.stage === "copying"
       ? "Copiando mods do Workshop"
     : progress?.stage === "extracting"
       ? operation === "mods" ? "Extraindo mods" : "Preparando os arquivos"
-      : operation === "mods" ? "Baixando mods" : "Baixando o pacote");
+      : operation === "integrations"
+        ? "Baixando os arquivos do complemento"
+        : operation === "mods" ? "Baixando mods" : "Baixando o pacote");
   const homePackageVersion = packageVersionDisplay(packageVersion, checkingPackageVersion, language);
   const launchStatusLabel = gameIsRunning
     ? "Jogo em execução"
@@ -1840,11 +1898,22 @@ function App() {
                       <b>{t("PZ Optimization")}</b>
                       <small>
                         {launcherSettings?.pzOptimizationDetected
-                          ? t("Detected. Adds the PZOpt launcher to Steam launch options.")
+                          ? t("Detected. Enables PZ Optimization for the selected launch mode.")
                           : t("No PZ Optimization files were detected in the selected game folder.")}
                       </small>
                     </span>
                   </label>
+                  {!launcherSettings?.pzOptimizationDetected && (
+                    <button
+                      className="folder-button launch-integration-install"
+                      type="button"
+                      onClick={() => void installLaunchIntegration("pzOptimization")}
+                      disabled={settingsBusy || busy || launching || appUpdating || gameIsRunning || previewMode || !launcherSettings?.launchInstallAvailable}
+                    >
+                      <DownloadIcon />
+                      {t("Instalar PZ Optimization")}
+                    </button>
+                  )}
                   <label className="launch-mode-option">
                     <input
                       type="checkbox"
@@ -1864,13 +1933,24 @@ function App() {
                       <b>{t("ZombieBuddy")}</b>
                       <small>
                         {launcherSettings?.zombieBuddyDetected
-                          ? t("Detected. Adds the ZombieBuddy agent to Steam launch options.")
+                          ? t("Detected. Enables the ZombieBuddy agent for the selected launch mode.")
                           : t("No ZombieBuddy files were detected in the selected game folder.")}
                       </small>
                     </span>
                   </label>
+                  {!launcherSettings?.zombieBuddyDetected && (
+                    <button
+                      className="folder-button launch-integration-install"
+                      type="button"
+                      onClick={() => void installLaunchIntegration("zombieBuddy")}
+                      disabled={settingsBusy || busy || launching || appUpdating || gameIsRunning || previewMode || !launcherSettings?.launchInstallAvailable}
+                    >
+                      <DownloadIcon />
+                      {t("Instalar ZombieBuddy")}
+                    </button>
+                  )}
                   <small className="launch-mode-integration-note">
-                    {t("A Steam será reiniciada com sua confirmação quando as opções de inicialização precisarem mudar.")}
+                    {t("Ao usar a Steam, ela será reiniciada com sua confirmação quando as opções precisarem mudar.")}
                   </small>
                   </div>,
                   document.body,
@@ -1955,7 +2035,7 @@ function App() {
               </button>
               <button className="primary-button update-before-play-button" type="button" onClick={() => {
                 setShowSteamRestartConfirmation(false);
-                void launchInstalledGame(true);
+                void launchInstalledGame(true, true);
               }}>
                 {t("Reiniciar Steam e jogar")}
               </button>
@@ -1992,6 +2072,47 @@ function App() {
               >
                 {forceStoppingGame ? <span className="button-spinner small" aria-hidden="true" /> : null}
                 {t(forceStoppingGame ? "Encerrando o jogo..." : "Forçar encerramento")}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+      {missingIntegrationsPrompt && (
+        <div className="modal-backdrop">
+          <section className="outdated-package-modal missing-integrations-modal" role="dialog" aria-modal="true" aria-labelledby="missing-integrations-title">
+            <span className="mods-eyebrow">{t("COMPLEMENTOS DO JOGO")}</span>
+            <h2 id="missing-integrations-title">{t("Instalar complementos recomendados?")}</h2>
+            <p>{t("Esta instalação do Project Zomboid não tem todos os complementos recomendados. Você pode instalar agora ou continuar sem eles.")}</p>
+            <div className="missing-integration-list">
+              {missingIntegrationsPrompt.includes("pzOptimization") && (
+                <div className="missing-integration-row">
+                  <div><strong>{t("PZ Optimization")}</strong><span>{t("O launcher baixa a versão compatível com esta instalação do jogo.")}</span></div>
+                  <button className="folder-button" type="button" onClick={() => void installLaunchIntegration("pzOptimization")} disabled={busy || launching || gameIsRunning || previewMode}>
+                    {t("Instalar")}
+                  </button>
+                </div>
+              )}
+              {missingIntegrationsPrompt.includes("zombieBuddy") && (
+                <div className="missing-integration-row">
+                  <div><strong>{t("ZombieBuddy")}</strong><span>{t("Instala o agente e o mod, preservando seus mods ativos.")}</span></div>
+                  <button className="folder-button" type="button" onClick={() => void installLaunchIntegration("zombieBuddy")} disabled={busy || launching || gameIsRunning || previewMode}>
+                    {t("Instalar")}
+                  </button>
+                </div>
+              )}
+            </div>
+            <button className="missing-integration-dismiss" type="button" onClick={() => void dismissMissingIntegrationsPrompt()} disabled={busy || previewMode}>
+              {t("Não recomendar novamente para esta instalação")}
+            </button>
+            <div className="modal-actions">
+              <button className="folder-button" type="button" onClick={() => setMissingIntegrationsPrompt(null)} disabled={busy}>
+                {t("Cancelar")}
+              </button>
+              <button className="primary-button play-outdated-button" type="button" onClick={() => {
+                setMissingIntegrationsPrompt(null);
+                void launchInstalledGame(false, true);
+              }} disabled={busy || launching || gameIsRunning || previewMode}>
+                {t("Jogar sem instalar")}
               </button>
             </div>
           </section>
