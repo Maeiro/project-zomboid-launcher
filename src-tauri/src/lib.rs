@@ -507,7 +507,7 @@ fn force_stop_game(app: AppHandle) -> Result<usize, String> {
 fn running_game_processes(install_dir: &Path) -> Result<Vec<GameProcess>, String> {
     #[cfg(windows)]
     {
-        let quoted_install_dir = install_dir.to_string_lossy().replace('\'', "''");
+        let quoted_install_dir = normalized_path_string(install_dir).replace('\'', "''");
         let script = format!(
             "$ErrorActionPreference = 'Stop'; $installDir = [System.IO.Path]::GetFullPath('{quoted_install_dir}').TrimEnd([char]'\\'); $processes = @(Get-CimInstance -ClassName Win32_Process | Where-Object {{ $gameExecutable = $_.Name -match '^(ProjectZomboid(?:32|64)?)\\.exe$'; $exeMatches = $_.ExecutablePath -and $_.ExecutablePath.StartsWith($installDir + '\\', [StringComparison]::OrdinalIgnoreCase); $commandMatches = $_.CommandLine -and $_.CommandLine.IndexOf($installDir + '\\', [StringComparison]::OrdinalIgnoreCase) -ge 0; $javaFromInstall = $_.Name -match '^javaw?\\.exe$' -and ($exeMatches -or $commandMatches); $gameExecutable -or $javaFromInstall }}); ConvertTo-Json -InputObject @($processes | ForEach-Object {{ [PSCustomObject]@{{ processId = [int]$_.ProcessId; name = [string]$_.Name }} }}) -Compress"
         );
@@ -534,7 +534,7 @@ fn running_game_processes(install_dir: &Path) -> Result<Vec<GameProcess>, String
 
 #[tauri::command]
 fn get_mods_path(app: AppHandle) -> Result<String, String> {
-    Ok(user_mods_dir(&app)?.to_string_lossy().into_owned())
+    Ok(normalized_path_string(&user_mods_dir(&app)?))
 }
 
 #[tauri::command]
@@ -554,6 +554,7 @@ fn open_configured_folder(app: AppHandle, folder: String) -> Result<(), String> 
     if !path.is_dir() {
         return Err(missing_error.into());
     }
+    let path = normalize_windows_path(&path);
 
     #[cfg(windows)]
     {
@@ -577,7 +578,7 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
     let install_dir = selected_install_dir(&app)?;
     #[cfg(windows)]
     let detected_steam_install_dir =
-        steam_game_install_dir().map(|path| path.to_string_lossy().into_owned());
+        steam_game_install_dir().map(|path| normalized_path_string(&path));
     #[cfg(not(windows))]
     let detected_steam_install_dir = None;
     let steam_install_dir = settings
@@ -593,12 +594,10 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
         .as_deref()
         .map(detect_launch_integrations)
         .unwrap_or_default();
-    let launch_script = settings.launch_script.clone().unwrap_or_else(|| {
-        install_dir
-            .join("Start-PZ-NoSteam.cmd")
-            .to_string_lossy()
-            .into_owned()
-    });
+    let launch_script = settings
+        .launch_script
+        .clone()
+        .unwrap_or_else(|| normalized_path_string(&install_dir.join("Start-PZ-NoSteam.cmd")));
 
     Ok(LauncherSettingsSnapshot {
         language: settings
@@ -609,7 +608,7 @@ fn get_launcher_settings(app: AppHandle) -> Result<LauncherSettingsSnapshot, Str
             .to_string(),
         steam_install_dir,
         custom_steam_install_dir: settings.steam_install_dir.is_some(),
-        mods_dir: user_mods_dir(&app)?.to_string_lossy().into_owned(),
+        mods_dir: normalized_path_string(&user_mods_dir(&app)?),
         custom_mods_dir: settings.mods_dir.is_some(),
         launch_script,
         custom_launch_script: settings.launch_script.is_some(),
@@ -1009,7 +1008,7 @@ async fn remove_installed_mods(
 
 #[tauri::command]
 fn set_install_dir(app: AppHandle, install_dir: String) -> Result<LauncherStatus, String> {
-    let path = PathBuf::from(&install_dir);
+    let path = normalize_windows_path(Path::new(&install_dir));
     if !path.is_absolute() || path.file_name().is_none() {
         return Err("Escolha uma pasta válida para instalar o jogo.".into());
     }
@@ -1023,7 +1022,7 @@ fn set_install_dir(app: AppHandle, install_dir: String) -> Result<LauncherStatus
     }
 
     let mut settings = read_settings(&app)?;
-    settings.install_dir = Some(path.to_string_lossy().into_owned());
+    settings.install_dir = Some(normalized_path_string(&path));
     write_settings(&app, &settings)?;
 
     status_for(&app, false)
@@ -1209,9 +1208,9 @@ fn launch_game_inner(app: AppHandle, restart_steam: bool) -> Result<(), String> 
         let command_args = pz_optimization_launch_command(&launch_file, no_steam_mode)
             .unwrap_or_else(|| {
                 if no_steam_mode {
-                    format!("\"{}\" -nosteam", launch_file.display())
+                    format!("\"{}\" -nosteam", normalized_path_string(&launch_file))
                 } else {
-                    format!("\"{}\"", launch_file.display())
+                    format!("\"{}\"", normalized_path_string(&launch_file))
                 }
             });
         #[cfg(windows)]
@@ -1403,7 +1402,7 @@ fn compose_steam_launch_options(
 
 #[cfg(windows)]
 fn quote_windows_path(path: &Path) -> String {
-    format!("\"{}\"", path.to_string_lossy())
+    format!("\"{}\"", normalized_path_string(path))
 }
 
 #[cfg(windows)]
@@ -1761,7 +1760,7 @@ fn steam_game_install_dir() -> Option<PathBuf> {
             let manifest_text = fs::read_to_string(manifest).ok()?;
             let install_dir = install_dir_regex.captures(&manifest_text)?.get(1)?.as_str();
             let path = library.join("steamapps").join("common").join(install_dir);
-            is_game_install(&path).then_some(path)
+            is_game_install(&path).then(|| normalize_windows_path(&path))
         })
 }
 
@@ -2016,7 +2015,7 @@ fn pz_optimization_launch_command(launch_file: &Path, no_steam_mode: bool) -> Op
         return None;
     }
 
-    let script_dir = launch_file.parent()?.to_string_lossy();
+    let script_dir = normalized_path_string(launch_file.parent()?);
     let script_dir = format!("{}\\", script_dir.trim_end_matches(['\\', '/']));
     let mut command = line.replace("%~dp0", &script_dir);
     let ends_with_no_steam = command
@@ -2037,7 +2036,7 @@ fn status_for(app: &AppHandle, busy: bool) -> Result<LauncherStatus, String> {
     let install_dir = selected_install_dir(app)?;
     Ok(LauncherStatus {
         installed: is_game_install(&install_dir),
-        install_dir: install_dir.to_string_lossy().into_owned(),
+        install_dir: normalized_path_string(&install_dir),
         busy,
     })
 }
@@ -2045,7 +2044,7 @@ fn status_for(app: &AppHandle, busy: bool) -> Result<LauncherStatus, String> {
 fn selected_install_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let settings = read_settings(app)?;
     if let Some(path) = settings.install_dir {
-        return Ok(PathBuf::from(path));
+        return Ok(normalize_windows_path(Path::new(&path)));
     }
 
     let home = app
@@ -2194,14 +2193,14 @@ fn ensure_community_server_for_user(app: AppHandle) -> Result<(), String> {
 fn selected_launch_script(app: &AppHandle) -> Result<PathBuf, String> {
     let settings = read_settings(app)?;
     if let Some(path) = settings.launch_script {
-        return Ok(PathBuf::from(path));
+        return Ok(normalize_windows_path(Path::new(&path)));
     }
 
     Ok(selected_install_dir(app)?.join("Start-PZ-NoSteam.cmd"))
 }
 
 fn validate_mods_dir(path: &str) -> Result<String, String> {
-    let path = PathBuf::from(path);
+    let path = normalize_windows_path(Path::new(path));
     if !path.is_absolute() || path.file_name().is_none() {
         return Err("Escolha uma pasta de mods válida.".into());
     }
@@ -2213,11 +2212,11 @@ fn validate_mods_dir(path: &str) -> Result<String, String> {
         return Err("Escolha uma pasta de mods válida.".into());
     }
 
-    Ok(path.to_string_lossy().into_owned())
+    Ok(normalized_path_string(&path))
 }
 
 fn validate_launch_script(path: &str) -> Result<String, String> {
-    let path = PathBuf::from(path);
+    let path = normalize_windows_path(Path::new(path));
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -2233,7 +2232,7 @@ fn validate_launch_script(path: &str) -> Result<String, String> {
         return Err("Escolha um arquivo .exe, .cmd ou .bat válido.".into());
     }
 
-    Ok(path.to_string_lossy().into_owned())
+    Ok(normalized_path_string(&path))
 }
 
 fn validate_google_drive_url(value: &str) -> Result<String, String> {
@@ -2367,6 +2366,58 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(directory.join("settings.json"))
 }
 
+fn normalize_windows_path(path: &Path) -> PathBuf {
+    let value = path.as_os_str().to_string_lossy();
+    let unc_prefix = r"\\?\UNC\";
+    if value
+        .get(..unc_prefix.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(unc_prefix))
+    {
+        return PathBuf::from(format!(r"\\{}", &value[unc_prefix.len()..]));
+    }
+
+    let extended_prefix = r"\\?\";
+    if let Some(path_without_prefix) = value.get(extended_prefix.len()..).filter(|_| {
+        value
+            .get(..extended_prefix.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(extended_prefix))
+    }) {
+        let bytes = path_without_prefix.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+        {
+            return PathBuf::from(path_without_prefix);
+        }
+    }
+
+    path.to_path_buf()
+}
+
+fn normalized_path_string(path: &Path) -> String {
+    normalize_windows_path(path).to_string_lossy().into_owned()
+}
+
+fn normalize_settings_paths(settings: &mut Settings) -> bool {
+    let mut changed = false;
+    for value in [
+        &mut settings.install_dir,
+        &mut settings.steam_install_dir,
+        &mut settings.mods_dir,
+        &mut settings.launch_script,
+    ] {
+        if let Some(path) = value {
+            let normalized = normalized_path_string(Path::new(path));
+            if *path != normalized {
+                *path = normalized;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn read_settings(app: &AppHandle) -> Result<Settings, String> {
     let path = settings_path(app)?;
     let mut settings = if path.exists() {
@@ -2377,6 +2428,7 @@ fn read_settings(app: &AppHandle) -> Result<Settings, String> {
     } else {
         Settings::default()
     };
+    let mut settings_changed = normalize_settings_paths(&mut settings);
 
     let installer_language_path = path.with_file_name("installer-language.txt");
     if let Ok(installer_language) = fs::read_to_string(&installer_language_path) {
@@ -2385,9 +2437,13 @@ fn read_settings(app: &AppHandle) -> Result<Settings, String> {
             && settings.language.as_deref() != Some(installer_language)
         {
             settings.language = Some(installer_language.to_string());
-            write_settings(app, &settings)?;
+            settings_changed = true;
         }
         let _ = fs::remove_file(installer_language_path);
+    }
+
+    if settings_changed {
+        write_settings(app, &settings)?;
     }
 
     Ok(settings)
@@ -2395,7 +2451,9 @@ fn read_settings(app: &AppHandle) -> Result<Settings, String> {
 
 fn write_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     let path = settings_path(app)?;
-    let bytes = serde_json::to_vec_pretty(settings)
+    let mut settings = settings.clone();
+    normalize_settings_paths(&mut settings);
+    let bytes = serde_json::to_vec_pretty(&settings)
         .map_err(|_| "Não foi possível salvar as configurações do launcher.".to_string())?;
     let temporary_path = path.with_file_name(format!(
         ".launcher-settings-{}-{}.tmp",
@@ -4507,11 +4565,11 @@ fn is_game_install(path: &Path) -> bool {
 }
 
 fn validate_steam_install_dir(path: &str) -> Result<String, String> {
-    let path = PathBuf::from(path);
+    let path = normalize_windows_path(Path::new(path));
     if !path.is_absolute() || !is_game_install(&path) {
         return Err("Escolha a pasta válida da instalação Steam do Project Zomboid.".into());
     }
-    Ok(path.to_string_lossy().into_owned())
+    Ok(normalized_path_string(&path))
 }
 
 fn move_game_installation_inner(
@@ -4555,22 +4613,12 @@ fn move_game_installation_inner(
         .mods_dir
         .as_deref()
         .and_then(|mods_dir| relative_path_inside_install(mods_dir, &source));
-    settings.install_dir = Some(destination.to_string_lossy().into_owned());
+    settings.install_dir = Some(normalized_path_string(&destination));
     if let Some(relative_path) = script_relative_path {
-        settings.launch_script = Some(
-            destination
-                .join(relative_path)
-                .to_string_lossy()
-                .into_owned(),
-        );
+        settings.launch_script = Some(normalized_path_string(&destination.join(relative_path)));
     }
     if let Some(relative_path) = mods_relative_path {
-        settings.mods_dir = Some(
-            destination
-                .join(relative_path)
-                .to_string_lossy()
-                .into_owned(),
-        );
+        settings.mods_dir = Some(normalized_path_string(&destination.join(relative_path)));
     }
 
     let was_renamed = match fs::rename(&source, &destination) {

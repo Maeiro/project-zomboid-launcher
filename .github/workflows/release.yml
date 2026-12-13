@@ -77,11 +77,9 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: Project Zomboid Launcher ${{ github.ref_name }}
           releaseBody: |
-            ## Improvements
-            - Reorganized the Mods page into a dedicated mod list and a separate controls column, giving the list more room and reducing competing panels.
-            - Moved search, filters, source selection, and selection actions next to the list they control; each mod row now keeps its name and package status easy to scan.
-            - Simplified package update and saved preset controls, with clearer labels and less repeated explanatory text.
-            - Moved the mods folder shortcut to a compact footer and added expandable help for package updates, presets, and Workshop copies.
+            ## Fixed
+            - Fixed the PZOpt launch path sent to Steam. Windows extended paths such as `\\?\D:\...` are now converted to normal drive or UNC paths before they reach Steam, command scripts, and Explorer.
+            - Normalized game, Steam, mods, and startup-script paths when saving and displaying launcher settings. Existing saved paths are cleaned up automatically when settings are loaded.
           releaseDraft: true
           uploadUpdaterJson: true
           uploadWorkflowArtifacts: true
